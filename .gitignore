@@ -1,0 +1,29 @@
+# 公開リポジトリなので、入れるファイルを1つずつ指定する。
+# 素材（動画・音声・画像）、完成品、人物層、作業フォルダ、顔のモデルは入れない。
+/*
+!/.gitignore
+!/README.md
+!/tts_gemini.py
+!/lipsync_mouth.py
+!/composite.py
+
+!/greenlip/
+/greenlip/*
+!/greenlip/README.md
+!/greenlip/greenlip.py
+!/greenlip/make_test.py
+!/greenlip/make_test_vowel.py
+!/greenlip/score_vowel.py
+
+!/skills/
+
+# どこにあっても入れない
+__pycache__/
+*.pyc
+CLAUDE.md
+.env
+*.mp4
+*.mov
+*.webm
+*.wav
+*.png
