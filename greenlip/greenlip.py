@@ -60,14 +60,27 @@ def despill(frame, a, strength=1.0):
     f = frame.astype(np.float32)
     b, g, r = f[..., 0], f[..., 1], f[..., 2]
     lim = np.maximum(r, b)
+    if os.environ.get("GREENLIP_EDGEAVG", "1") != "0":
+        # 縁の帯では G を (R+B)/2 までに抑える(max(R,B) までだと髪の束がオリーブ色に残った)
+        K = int(os.environ.get("GREENLIP_EDGEBAND", "41"))           # 縁から 20px(髪の束が縁の内側まで緑を含む)
+        band = cv2.dilate((a < 0.98).astype(np.uint8), np.ones((K, K), np.uint8)) > 0
+        lim = np.where(band, np.minimum(lim, (r + b) / 2 + 6), lim)
     spill = np.maximum(0, g - lim)
-    w = strength * np.where(a < 0.98, 1.0, 0.6)
+    # 2026-12-05 47.png: 細い髪の束は a=1 でも緑の照り返しが残る(0.6 では最大 +61)。縁から 8px の帯は全力で抑える
+    edge = cv2.dilate((a < 0.98).astype(np.uint8), np.ones((int(os.environ.get("GREENLIP_EDGEBAND", "41")),) * 2, np.uint8)) > 0
+    w = strength * np.where(edge, 1.0, 0.6)
     f[..., 1] = g - spill * w
     return np.clip(f, 0, 255).astype(np.uint8)
 
 
 def cutout(frame, key, args):
     a = chroma_alpha(frame, key, args.key_t1, args.key_t2)
+    if os.environ.get("GREENLIP_GEXCESS", "1") != "0":
+        # 2026-12-05 47.png: 暗い緑・くすんだ緑(例 BGR 36,215,52)は CrCb の距離ではキーから遠く、不透明度 .88 で残った。
+        # 緑が max(R,B) をどれだけ上回るかでも透明にする(髪の照り返し程度 +20 までは残す)
+        f = frame.astype(np.float32)
+        ex = f[..., 1] - np.maximum(f[..., 0], f[..., 2])
+        a = np.minimum(a, np.clip(1 - (ex - 20) / 60, 0, 1)).astype(np.float32)
     rgb = despill(frame, a, args.despill)
     return np.dstack([rgb, (a * 255).astype(np.uint8)])
 
@@ -771,23 +784,119 @@ def text_states(text):
     return [(s[0], s[1], s[2] if len(s) > 2 else False) for s in st]
 
 
-def viterbi_align(states, lv, C):
-    """台詞の並びを 音声のコマに割り当てる(左から右へ、各状態に1コマ以上。休みと閉じ口の頭は飛ばしてよい)"""
+def _viterbi_dur(E, states, optional, lv):
+    """続いている長さ r を覚えた Viterbi(音ごとの長さの目安)。
+    子音は状態を持たないので、母音は「前の子音を含むモーラ」の長さとして扱う。範囲は話す速さ(声のあるコマ ÷ モーラ数)で伸縮"""
+    T, S = E.shape
+    labs = [st[0] for st in states]; dev = [bool(st[2]) for st in states]
+    mora = sum(1 for l in labs if l in VOWELS or l in ("N", "CL"))
+    f = float(np.clip((lv >= 0.05).sum() / max(mora, 1), 2.5, 9.0))       # 1 モーラのコマ数(30fps で 4 ≒ 133ms が普通)
+    lo = np.ones(S); hi = np.full(S, np.inf)
+    for j, l in enumerate(labs):
+        if l in VOWELS:
+            lo[j], hi[j] = (1, max(2, 1.0 * f)) if dev[j] else (max(1, 0.4 * f), max(3, 2.2 * f))
+        elif l == "N":
+            lo[j], hi[j] = max(1, 0.25 * f), max(2, 1.3 * f)
+        elif l == "CL":
+            lo[j], hi[j] = max(1, 0.5 * f), max(2, 1.8 * f)
+        elif l == "M":
+            lo[j], hi[j] = 1, max(2, 0.9 * f)
+        elif l == "SILW":
+            lo[j] = 3                                                       # 息継ぎは 0.1 秒以上(子音の短い弱まりは拾わない)
+    R = int(np.nanmax(np.where(np.isfinite(hi), hi, 0)) * 1.5) + 2
+    rr = np.arange(R + 1, dtype=float)                                     # 添字 r = 1..R(R は「R 以上」)
+    ko = float(os.environ.get("GREENLIP_DUR_OVER", "0.3")); ku = float(os.environ.get("GREENLIP_DUR_UNDER", "1.0"))
+    over = ko * np.maximum(0, rr[None, :] - hi[:, None])                   # 長すぎると 1 コマごとに増える
+    under = ku * np.maximum(0, lo[:, None] - rr[None, :])                  # 短すぎるまま次へ移るとき
+    under[:, 0] = np.inf
+    skipc = np.array([1.0 if l == "M" else 0.0 for l in labs])             # 閉じ口を飛ばすのは少し高く
+    INF = 1e18
+    D = np.full((S, R + 1), INF)
+    D[0, 1] = E[0, 0]
+    if optional[0]:
+        D[1, 1] = E[0, 1]
+    bpR = np.zeros((T, S), np.int8); b1s = np.zeros((T, S), np.int32); b1r = np.zeros((T, S), np.int32)
+    for t in range(1, T):
+        N_ = np.full((S, R + 1), INF)
+        N_[:, 2:R + 1] = D[:, 1:R] + over[:, 2:R + 1]
+        selfR = D[:, R] + over[:, R]
+        bpR[t] = selfR < N_[:, R]
+        N_[:, R] = np.minimum(N_[:, R], selfR)
+        endc = D + under
+        er = np.argmin(endc, 1); ev = endc[np.arange(S), er]
+        adv = np.concatenate([[INF], ev[:-1]])
+        skp = np.concatenate([[INF, INF], ev[:-2] + skipc[1:-1]])
+        skp = np.where(np.concatenate([[False], optional[:-1]]), skp, INF)
+        use_skip = skp < adv
+        N_[:, 1] = np.where(use_skip, skp, adv)
+        b1s[t] = np.where(use_skip, np.arange(S) - 2, np.arange(S) - 1)
+        b1r[t] = np.where(use_skip, np.concatenate([[0, 0], er[:-2]]), np.concatenate([[0], er[:-1]]))
+        D = N_ + E[t][:, None]
+    endc = D + under
+    j = S - 1
+    if S > 1 and optional[-1] and endc[S - 2].min() < endc[S - 1].min():
+        j = S - 2
+    r = int(np.argmin(endc[j]))
+    path = np.empty(T, int)
+    for t in range(T - 1, -1, -1):
+        path[t] = j
+        if t == 0:
+            break
+        if r == 1:
+            j, r = int(b1s[t, j]), int(b1r[t, j])
+        elif r == R and bpR[t, j]:
+            r = R
+        else:
+            r -= 1
+    return path
+
+
+def viterbi_align(states, lv, C, return_path=False, prior=0.0):
+    """台詞の並びを 音声のコマに割り当てる(左から右へ、各状態に1コマ以上。休みと閉じ口の頭は飛ばしてよい)
+    prior>0: 時間の目安。声の出ている時間の進み具合から「いま台詞の何番目の音か」を見積もり、
+    大きく外れる割り当てを高くする(1 つの母音が 1.5 秒も伸びる崩れを防ぐ)。無声の母音も声が大きい所では高くする"""
     T, S = len(lv), len(states)
     E = np.zeros((T, S))
     quiet = lv < 0.05
     for j, (lab, opt, dev) in enumerate(states):
         if lab in VOWELS:
-            E[:, j] = (1.0 if dev else C[lab] * 0.8 + quiet * 2.5)
+            if dev and prior > 0:
+                E[:, j] = 1.0 + 1.5 * np.clip(lv, 0, 1)          # 無声の母音は短く小さい音
+            elif prior > 0:
+                E[:, j] = np.minimum(C[lab] * 0.8, float(os.environ.get("GREENLIP_VCAP", "1.4"))) + quiet * 2.5   # 合わない母音でも際限なく高くしない(安い子音に逃げない)
+            else:
+                E[:, j] = (1.0 if dev else C[lab] * 0.8 + quiet * 2.5)
         elif lab == "SIL":
             E[:, j] = 3.0 * lv
+            # ループ5: 休みは長さの上限が無く 3.0×声 だけなので、声 .3〜.5 の所を母音(上限 2.0+長さの超過)より安く吸っていた
+            # (A では声のあるコマの 1/3 が休み)。声がはっきりある所の休みは高くする
+            sv = float(os.environ.get("GREENLIP_SILVOICE", "2"))
+            if prior > 0 and sv > 0:
+                E[:, j] += sv * np.clip((lv - 0.12) / 0.2, 0, 1)
+        elif lab == "SILW":
+            # 2026-12-05 単語の間の息継ぎ(台詞に読点が無い所)。音がはっきり消えたコマだけ安く、声のあるコマは高い
+            E[:, j] = 3.0 * lv + 6.0 * (lv >= float(os.environ.get("GREENLIP_SILW_LV", "0.12")))
         elif lab == "CL":
             E[:, j] = 3.0 * lv + 0.3
         elif lab == "N":
-            E[:, j] = np.minimum(C["N"] * 0.8 + 0.2, 1.6) + quiet * 0.5
+            # 上限 1.6 は母音(上限 2.0)より安く、母音の推定が外れた所を「ん」が長く吸っていた
+            E[:, j] = np.minimum(C["N"] * 0.8 + 0.2, 2.0 if prior > 0 else 1.6) + quiet * 0.5
+        elif prior > 0:                                        # M: 唇を閉じている間は音が小さい
+            E[:, j] = 1.0 + 1.5 * np.clip(lv, 0, 1)
         else:                                                  # M
             E[:, j] = 1.3 + np.maximum(0, lv - 0.5)
+    if prior > 0 and S > 2:
+        voiced = (lv >= 0.05).astype(float)
+        cum = np.cumsum(voiced) / max(voiced.sum(), 1.0)
+        vi = np.cumsum([0.0] + [0.0 if st[0] in ("SIL", "SILW") else 1.0 for st in states[:-1]])   # 休みを除いた何番目の音か
+        nv = max(vi[-1], 1.0); sig = max(3.0, 0.12 * nv)
+        dev_ = np.abs(vi[None, :] - cum[:, None] * nv)
+        E = E + prior * (np.maximum(0, dev_ - 1.0) / sig) ** 2
     optional = np.array([s[1] for s in states])
+    if prior > 0 and S > 2 and os.environ.get("GREENLIP_DUR", "1") != "0":
+        path = _viterbi_dur(E, states, optional, lv)
+        labels = [states[j][0] for j in path]
+        return (labels, path) if return_path else labels
     INF = 1e18
     D = np.full((T, S), INF); B = np.zeros((T, S), np.int16)
     D[0, 0] = E[0, 0]
@@ -810,7 +919,8 @@ def viterbi_align(states, lv, C):
     for t in range(T - 1, -1, -1):
         path[t] = j
         j -= int(B[t, j])
-    return [states[j][0] for j in path]
+    labels = [states[j][0] for j in path]
+    return (labels, path) if return_path else labels
 
 
 def vowel_sequence(args, meta, y, sr, lv, n):

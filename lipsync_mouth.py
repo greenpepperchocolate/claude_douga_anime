@@ -9,6 +9,11 @@
        python greenlip/greenlip.py sync --audio 音声.wav --text "台詞" --fps 24 --work work
 使い方 (mediapipe が動く専用環境 ~/.venvs/lipsync の python で実行する):
   python lipsync_mouth.py --video 元.mp4 --out 層/seriha_person.mov
+
+黙っている土台の動画がある場合(おすすめ。cel-layer-anime スキルの 10):
+  python lipsync_mouth.py --video あいうえお.mp4 --base 黙っている.mp4 --out 層/seriha_person_v3.mov
+  土台の体・頭・まばたきはそのまま流し、口の素材の動画から「唇とあご」を貼る。
+  あごは声に合わせてだけ動く。閉じの口は土台の口をそのまま使う(--closed-from mouth で素材の閉じ口)。
 """
 import argparse
 import json
@@ -29,6 +34,9 @@ MODEL = HERE / "greenlip" / "models" / "face_landmarker.task"
 STABLE = [33, 133, 362, 263, 168, 6, 197, 195, 4, 1, 127, 356]
 # 唇の外周。この内側とすぐ周りだけを差し替える(あご・首・髪は元の映像のまま)
 LIPS = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37, 39, 40, 185]
+# 土台モードで貼る「唇とあご」: あごの線(えらの少し内側〜あご先〜反対側)と、頬の下・鼻の下
+JAW = [58, 172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 365, 397, 288]
+LOWER_FACE = JAW + [427, 327, 2, 98, 207]
 
 
 def read_video(path):
@@ -132,12 +140,12 @@ def skill_donors(P, cels_path, video, fps):
     return donors, cands
 
 
-def pose_error(P, d, t):
-    """d コマ目の顔を t コマ目に重ねた時の、ずれの大きさ(小さいほど向きが近い)"""
-    M, _ = cv2.estimateAffinePartial2D(P[d][STABLE], P[t][STABLE], method=cv2.LMEDS)
+def pose_error(pd, pt):
+    """顔の点 pd を pt に重ねた時の、ずれの大きさ(小さいほど向きが近い)。別の動画どうしでも使える"""
+    M, _ = cv2.estimateAffinePartial2D(pd[STABLE], pt[STABLE], method=cv2.LMEDS)
     if M is None:
         return 1e9
-    return float(np.linalg.norm(cv2.transform(P[d][None, STABLE], M)[0] - P[t][STABLE], axis=1).mean())
+    return float(np.linalg.norm(cv2.transform(pd[None, STABLE], M)[0] - pt[STABLE], axis=1).mean())
 
 
 def donor_candidates(P, donors):
@@ -153,14 +161,16 @@ def donor_candidates(P, donors):
     return out
 
 
-def plan(P, seq, base_ids, cands):
-    """同じ口が続く区間ごとに、顔の向きが一番近い候補を1つ選ぶ(区間内で変えるとチラつくため)"""
+def plan(P, seq, base_ids, cands, PB=None):
+    """同じ口が続く区間ごとに、顔の向きが一番近い候補を1つ選ぶ(区間内で変えるとチラつくため)。
+    PB は土台の動画の顔の点(省略時は口の素材と同じ動画を土台にする)"""
+    PB = P if PB is None else PB
     picks, k = [], 0
     while k < len(seq):
         j = k
         while j + 1 < len(seq) and seq[j + 1] == seq[k]:
             j += 1
-        err = [np.mean([pose_error(P, d, t) for t in base_ids[k:j + 1]]) for d in cands[seq[k]]]
+        err = [np.mean([pose_error(P[d], PB[t]) for t in base_ids[k:j + 1]]) for d in cands[seq[k]]]
         picks += [int(cands[seq[k]][int(np.argmin(err))])] * (j - k + 1)
         k = j + 1
     return picks
@@ -190,6 +200,41 @@ def swap_mouth(base, pb, donor, pd):
     diff = np.median(base[skin].astype(np.float32) - warped[skin].astype(np.float32), axis=0)
     patch = np.clip(warped.astype(np.float32) + diff, 0, 255)
     return (patch * soft + base.astype(np.float32) * (1 - soft)).astype(np.uint8)
+
+
+def swap_lower_face(base, pb, donor, pd):
+    """土台モード: donor の唇とあご(鼻の下〜あご先)を、base の顔に合わせて貼る。
+    位置・大きさ・傾きは目と鼻の点で合わせ、色の差は境目の肌でならす"""
+    M, _ = cv2.estimateAffinePartial2D(pd[STABLE], pb[STABLE], method=cv2.LMEDS)
+    if M is None:
+        return base
+    h, w = base.shape[:2]
+    warped = cv2.warpAffine(donor, M, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    moved = cv2.transform(pd[None, LOWER_FACE], M)[0]
+    # 土台のあごと、貼るあご(口を開けると下がる)の両方を覆う
+    hull = cv2.convexHull(np.vstack([pb[LOWER_FACE], moved]).astype(np.int32))
+    mask = np.zeros((h, w), np.uint8)
+    cv2.fillConvexPoly(mask, hull, 255)
+    face_w = float(np.linalg.norm(pb[33] - pb[263]))
+    k = int(face_w * 0.06) | 1
+    mask = cv2.dilate(mask, np.ones((k, k), np.uint8))
+    soft = cv2.GaussianBlur(mask.astype(np.float32) / 255, (0, 0), face_w * 0.045)[..., None]
+    r = int(face_w * 0.08) | 1
+    ring = (cv2.dilate(mask, np.ones((r, r), np.uint8)) > 0) & (cv2.erode(mask, np.ones((r, r), np.uint8)) == 0)
+    skin = ring & (base.mean(2) > 120) & (warped.mean(2) > 120) & (base[..., 1] < base[..., 2] + 40)  # 髪・緑は除く
+    if skin.sum() < 50:
+        skin = ring
+    diff = np.median(base[skin].astype(np.float32) - warped[skin].astype(np.float32), axis=0)
+    patch = np.clip(warped.astype(np.float32) + diff, 0, 255)
+    return (patch * soft + base.astype(np.float32) * (1 - soft)).astype(np.uint8)
+
+
+def pingpong(n, T):
+    """土台のコマを 0,1,…,n-1,n-2,…,1,0,1,… の順に並べる(黙っている動画なので、あごに合わせて選ぶ必要がない)"""
+    if n == 1:
+        return [0] * T
+    cyc = list(range(n)) + list(range(n - 2, 0, -1))
+    return [cyc[k % len(cyc)] for k in range(T)]
 
 
 def choose_base(P, seq, donors, jaw_weight):
@@ -253,7 +298,10 @@ def person_layer(frame, key, g, choke):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--video", required=True)
+    ap.add_argument("--video", required=True, help="口の素材の動画(あいうえお を伸ばして言う、声入り)")
+    ap.add_argument("--base", help="黙っている土台の動画。付けると体・頭はこの動画のまま、唇とあごを貼る")
+    ap.add_argument("--closed-from", choices=["base", "mouth"], default="base",
+                    help="土台モードの閉じの口: base=土台の口のまま(既定) / mouth=口の素材の閉じ口を貼る")
     ap.add_argument("--timesheet", default="work/timesheet.json")
     ap.add_argument("--cels", help="greenlip.py analyze の cels.json(省略時はタイムシートと同じフォルダ)")
     ap.add_argument("--out", required=True, help="人物層の .mov(同じ名前の .webm と .json も作る)")
@@ -286,20 +334,40 @@ def main():
     unknown = sorted(set(seq) - set(donors))
     if unknown:
         sys.exit(f"タイムシートに知らない口の名前があります: {unknown}")
-    base_ids = choose_base(P, seq, donors, args.jaw_weight)
-    picks = plan(P, seq, base_ids, cands if cands is not None else donor_candidates(P, donors))
+    cands = cands if cands is not None else donor_candidates(P, donors)
+    if args.base:
+        bframes, bfps = read_video(args.base)
+        if abs(bfps - fps) > 0.01:
+            sys.exit(f"土台の動画の fps ({bfps}) を口の素材 ({fps}) に合わせてください")
+        if bframes[0].shape != frames[0].shape:
+            print(f"  ※ 土台 {bframes[0].shape[1]}x{bframes[0].shape[0]} と口の素材 "
+                  f"{frames[0].shape[1]}x{frames[0].shape[0]} の大きさが違います(顔の点で合わせます)")
+        PB = landmarks(bframes, fps)
+        base_ids = pingpong(len(bframes), len(seq))
+        print(f"  土台: {args.base} ({len(bframes)} コマを往復して {len(seq)} コマに)")
+        picks = plan(P, seq, base_ids, cands, PB)
+        keep = [args.closed_from == "base" and s == "closed" for s in seq]
+    else:
+        base_ids = choose_base(P, seq, donors, args.jaw_weight)
+        picks = plan(P, seq, base_ids, cands)
+        bframes, PB, keep = frames, P, [False] * len(seq)
 
     sys.path.insert(0, str(HERE / "greenlip"))
     import greenlip as g
-    key = g.estimate_key(frames[0])
-    h, w = frames[0].shape[:2]
+    key = g.estimate_key(bframes[0])
+    h, w = bframes[0].shape[:2]
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = ["ffmpeg", "-n", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{w}x{h}", "-r", str(fps),
            "-i", "-", "-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le", "-alpha_bits", "16",
            "-vendor", "apl0", str(out)]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-    for t, d in zip(base_ids, picks):
-        f = swap_mouth(frames[t], P[t], frames[d], P[d])
+    for t, d, kp in zip(base_ids, picks, keep):
+        if kp:
+            f = bframes[t]
+        elif args.base:
+            f = swap_lower_face(bframes[t], PB[t], frames[d], P[d])
+        else:
+            f = swap_mouth(frames[t], P[t], frames[d], P[d])
         proc.stdin.write(person_layer(f, key, g, args.choke).tobytes())
     proc.stdin.close()
     if proc.wait():
@@ -310,7 +378,10 @@ def main():
         if r.returncode:
             sys.exit("人物層(.webm)の書き出しに失敗しました")
     info.write_text(json.dumps(dict(fps=fps, size=[w, h], frames=len(seq), source=str(args.video),
-                                    mouth=seq, base_frame=base_ids, mouth_frame=picks), ensure_ascii=False),
+                                    base=str(args.base) if args.base else None,
+                                    mouth=seq, base_frame=base_ids,
+                                    mouth_frame=[None if kp else d for d, kp in zip(picks, keep)]),
+                               ensure_ascii=False),
                     encoding="utf-8")
     print(f"人物層: {out}" + ("" if args.no_webm else f" / {webm}") + f"  {w}x{h} {fps}fps {len(seq) / fps:.2f}s")
 

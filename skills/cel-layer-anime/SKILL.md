@@ -154,15 +154,49 @@ i2v（動画生成AI）と違い、あとから背景の差し替え、人物の
 - **AI 生成の半写実の顔では、LBF 68点の口の開きと声の相関が 0.04** で不採用になり ROI 方式へ。MediaPipe も 0.19 と低い。原因は「い・う」は声があっても口が小さいこと（ずらしても上がらない）。相関だけで捨てず、母音区間ごとの口の開きの中央値（あ0.34 い0.13 う0.03 え0.28 お0.32）で形が正しいかを確かめる。
 - **スキルの「閉じ」の選び方（声が無いコマで ROI の暗さが最小）では、口が開き始めたコマを拾った**（AI 動画は声より先に口が開く）。無音のコマの中で、唇の間が実際に一番狭いコマを選ぶ。
 - **閉じた口を、あごが下がったコマに貼ると、口の下がふくらんで見える**。あご・頬まで貼ると、髪との境目ににじみや二重線が出る。→ 唇まわりだけ貼り、元動画のコマをあごの開きで選び直す（ずれ 0.066→0.026）。それでも、口を閉じた104コマ中11コマであごが下がり、あごの上下幅は閉じた口でも約15%、頭も46px 上下する。
-- **一番の対策は、土台を「黙っている動画」にすること**（10）。
+- **一番の対策は、土台を「黙っている動画」にすること**（10、`--base`）。
 - Windows の注意: OpenCV は日本語を含むパスのモデルを読めない（英数字の一時フォルダへ写して読む）。画像は `cv2.imdecode(np.fromfile(...))` で読む。JSON は必ず `encoding="utf-8"` で読み書きする（既定は cp932）。
 - 背景と出力の縦横比が違う時は、引き伸ばさず拡大して切る（`cover`）。縦の胸から上の素材を横長に置くと、肩と手が途中で切れて見える。横長が必要なら横長の素材を用意する。
 - Gemini TTS は `gemini-3.8-flash-tts`、若い声は `Leda`。10代の声は指示文で「15歳の女子高校生、高めで軽く…作りすぎたアニメ声にはしない」と書く（文字起こしでの判定は「10代後半〜20代前半」まで）。声の複製（voice replication）は成人本人の録音が必要で、AI の音声は使えない。
 
-## 10. 次にやること: 黙っている土台動画（未実装、2026-12-01 時点）
-- 同じキャラ・同じ構図・服・照明・グリーンバックで、**口を閉じたまま、頭はほぼ動かさず、まばたきと小さな体の揺れだけ**の動画を別に生成する（MiniMax H3 のプロンプトは `h3-prompt-writing`）。
-- 土台＝黙っている動画、口の素材＝あいうえお の動画にして、**唇とあご**を貼る。土台のあごは閉じたままなので、あごは声に合わせてだけ動く。
-- `lipsync_mouth.py` に「土台の動画」と「口の素材の動画」を分けて渡せるようにし、あごまで含む範囲を貼る処理を足す（2本の位置・大きさは顔の点で合わせ、色の差は境目の肌でならす）。
+## 10. 黙っている土台動画で唇とあごを貼る（2026-12-03 実装）
+- 同じキャラ・同じ構図・服・照明・グリーンバックで、**口を閉じたまま、頭はほぼ動かさず、まばたきと小さな体の揺れだけ**の動画を別に生成する（MiniMax H3 の I2VA。最初のコマは あいうえお の動画の口を閉じたコマ、同じ 480x864・24fps）。
+- `python lipsync_mouth.py --video あいうえお.mp4 --base 黙っている.mp4 --out 層/人物.mov`
+  - 土台の体・頭・まばたきはそのまま流す（コマは往復して台詞の長さに合わせる。あごで選び直す動的計画法は使わない）。
+  - 口の素材から**唇とあご**（鼻の下〜頬の下〜あごの線）を貼る。位置・大きさ・傾きは目と鼻の点（STABLE）で合わせ、貼る範囲は土台のあごと貼るあごの両方を覆う凸包。色の差は境目の肌（髪・緑を除く）の中央値でならす。
+  - 閉じの口は土台の口をそのまま使う（`--closed-from mouth` で素材の閉じ口を貼る）。口の素材のコマは、土台の顔の向きに一番近い候補を区間ごとに選ぶ。
+  - 土台と口の素材の fps は同じにする（違うと止まる）。大きさが違っても顔の点で合わせる。
+- 確かめた数字（仮の土台＝口を閉じたコマを少し揺らした動画、台詞 10.2 秒）: 閉じた口でのあごの上下幅 9.6% → **2.5%**、あごの開きと口の形の相関 0.68 → **0.95**、唇の開きと口の形の相関 0.93 → 0.94。口の形ごとの顔の並びで、境目のにじみ・二重線なし。**本物の黙っている動画ではまだ試していない**（届いたら同じ測り方で確かめる）。
+- H3 のプロンプト（I2VA、10 秒。服や髪はキャラに合わせて書き換える）:
+
+```text
+For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.
+
+integrated_multimodal_description: [Shot 1] Semi-realistic 3D-rendered portrait, a static medium close-up frames a teenage Japanese high-school girl from the chest up, centered and facing the camera directly, against a flat, evenly lit chroma-key green background, exactly as in <Picture 1>. She has long straight black hair falling past her shoulders and wears a white-collared school shirt with a red striped bow tie; her identity, hairstyle, clothing, framing and lighting stay identical to <Picture 1> throughout. For the entire 10 seconds she stays silent: her lips remain completely closed and relaxed, her jaw stays still, and she does not speak, smile, or move her mouth at any moment. At about 00:02.500 she blinks once naturally, and she blinks once more at about 00:07.000; otherwise her eyes stay open, looking straight into the lens. Her shoulders and chest rise and fall very gently with slow, calm breathing, while her head stays almost perfectly still, facing forward, with no nodding, tilting, or turning. Her hair hangs still and no strands cross her face or mouth. The lighting stays even and unchanged, and the green background remains uniform with no shadows or color shifts. The camera holds a static shot for the whole duration.
+
+overall_soundscape: Near silence for the whole video: only a very faint, steady room tone. No voice, no humming, no audible breathing, no rustling of clothes.
+
+non_diegetic_music: None.
+```
+
+## 11. avatar.py — 写真1枚 / 動画 / 表情差分 → 話すキャラ → HyperFrames（2026-12-03 追加）
+- `scripts/greenlip/avatar.py`。使い方・出力は `scripts/greenlip/README.md` の後半。`greenlip.py` の音声処理・母音の割り当て・クロマキー・顔の目印を流用する（同じフォルダに置く）。
+- 口は「開き」と「形（横に引く〜すぼめる）」の2つの数値。ポーズ集は近い2枚だけを混ぜる。眉＝声の高さ、うなずき＝強く言い始め、息＝0.25秒以上の休み、髪＝頭に遅れるバネ。答え合わせは書き出したコマで口の開きを測る（`check.png`）。
+- **LivePortrait（任意）**: `prepare --image x --lp` で写真1枚から表情コマ（口の開き6段×普通・横に引く・すぼめる・笑う、まばたき、ま・ば・ぱの閉じ口）を作り、ポーズ集にする。`bridges/lp_poses.py` を別の仮想環境 `~/.venvs/talkhead` で動かす。
+- **Wav2Lip（任意）**: `drive --mouth-driver wav2lip` で Wav2Lip に口を描かせ、絵は使わず唇のすき間と口の幅だけを測る。`bridges/w2l_mouth.py`。
+- 実地でわかったこと（Windows・GPU なし、2026-12-03）:
+  - LivePortrait は CPU で float16 の autocast を使うと止まったように遅い → `flag_use_half_precision=False`（ブリッジで設定済み）。切ると1枚数秒、29枚で約3分。
+  - LivePortrait の `init_retargeting_image` は画像の配列を受け付けない（`!= None` で落ちる）。英数字だけの一時フォルダに書いてパスで渡す。
+  - `hf download` の `--exclude a b` は後ろの指定をファイル名として扱い、除外したいものだけを落とす。重みは `snapshot_download(allow_patterns=["liveportrait/*","insightface/*"])` で取る。
+  - 公式 Google Drive の Wav2Lip の重みは今は TorchScript（`Wav2Lip-SD-NOGAN.pt` / `-GAN.pt`）。`torch.jit.load` で読む。
+  - **機械で合成した母音（`test/v_tts.wav`）では Wav2Lip の口はほとんど動かない**。テストは本物の TTS の声で行う。
+  - Wav2Lip の口は 96px でぼやけるので、暗い行を数える測り方（`dark_height`）では開きが 0 になる。唇の目印のすき間＋暗さの深さを足して3コマでならすと、声との相関 0.29 → 0.54。
+  - グリーンバックの MiniMax H3 動画（口を閉じたコマが無く、歯が見える顔）での結果: 動画のポーズ集＋Wav2Lip 相関 0.81、LivePortrait の表情コマ＋Wav2Lip 相関 0.93（書き出したコマでの答え合わせ）。HyperFrames の書き出しまで Windows で通る。
+  - 9:16 で字幕が2行になると、名前の帯と重なる（`hf/index.html` で位置を直す）。
+  - 普通の背景の写真は人物の切り抜きに rembg を使う。`pip install rembg` のままだと opencv-python-headless が入り、cv2.face 入りの opencv-contrib-python とぶつかる → `pip install --no-deps rembg` のあと `pooch jsonschema tqdm pymatting scikit-image onnxruntime` だけ入れる（2026-12-03、~/.venvs/lipsync で mediapipe・protobuf 4.25 のまま動作）。
+  - `--out` などのパスは avatar.py が絶対パスに直す（つなぎのスクリプトは別のフォルダで動くため、相対パスだと lp_source.png が見つからず落ちていた）。
+  - 写真1枚（実写調・普通の背景）＋ `--lp` ＋ `--mouth-driver wav2lip` で 9.7 秒の台詞: 相関 0.95、CPU で約6分。LivePortrait のポーズ集は 29 枚中 10 枚（口の開き×形のマスごとに1枚）。**LivePortrait のコマを全部使って3枚を混ぜる改造は、コマどうしの位置ずれで唇が二重ににじみ、相関 0.28 に落ちたので不採用**（混ぜる前に唇の点で合わせる必要がある）。
+- 利用条件: Wav2Lip の公開モデルは研究・個人・非商用限定。LivePortrait が使う InsightFace のモデルも非商用。販売物・依頼の仕事では既定（`--lp` なし・`--mouth-driver rules`）を使う。
 
 ## 必要なもの
 Python: opencv-contrib-python, numpy, scipy, matplotlib, pyopenjtalk（母音方式。Windows では pyopenjtalk-plus）、mediapipe 0.10.21（口の差し替え）、google-genai + python-dotenv（TTS。キーは `~/.env` の GEMINI_API_KEY）、ffmpeg（prores_ks・libvpx-vp9 付き）。

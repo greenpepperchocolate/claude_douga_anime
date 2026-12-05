@@ -14,6 +14,12 @@
 !/greenlip/make_test.py
 !/greenlip/make_test_vowel.py
 !/greenlip/score_vowel.py
+!/greenlip/avatar.py
+!/greenlip/bridges/
+!/greenlip/mouth_interp.py
+!/greenlip/mouth_traj.py
+!/greenlip/check_talk.py
+!/greenlip/lipsync_suite.py
 
 !/skills/
 

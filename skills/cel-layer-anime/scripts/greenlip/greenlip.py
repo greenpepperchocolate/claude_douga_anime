@@ -771,7 +771,7 @@ def text_states(text):
     return [(s[0], s[1], s[2] if len(s) > 2 else False) for s in st]
 
 
-def viterbi_align(states, lv, C):
+def viterbi_align(states, lv, C, return_path=False):
     """台詞の並びを 音声のコマに割り当てる(左から右へ、各状態に1コマ以上。休みと閉じ口の頭は飛ばしてよい)"""
     T, S = len(lv), len(states)
     E = np.zeros((T, S))
@@ -810,7 +810,8 @@ def viterbi_align(states, lv, C):
     for t in range(T - 1, -1, -1):
         path[t] = j
         j -= int(B[t, j])
-    return [states[j][0] for j in path]
+    labels = [states[j][0] for j in path]
+    return (labels, path) if return_path else labels
 
 
 def vowel_sequence(args, meta, y, sr, lv, n):

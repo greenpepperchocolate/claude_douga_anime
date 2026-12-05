@@ -37,7 +37,14 @@ python composite.py --person 層/seriha_person.mov --audio 音声素材/seriha.w
 - 声も入れる（口の位置と母音の答え合わせに使う）
 
 **注意**: 口だけを差し替えるので、あごは元の動画の動きのまま動きます。元の動画が話していると、声と関係なくあごが上下します。
-いちばん良いのは、土台に「黙っている動画」を別に用意することです（未実装。`skills/cel-layer-anime/SKILL.md` の 10）。
+いちばん良いのは、土台に「黙っている動画」を別に用意することです。`--base` で渡すと、体と頭は土台のまま、
+口の素材から唇とあごを貼るので、あごは声に合わせてだけ動きます（仮の土台で、閉じた口のあごの上下 9.6% → 2.5%）。
+
+```bash
+python lipsync_mouth.py --video 動画素材/話者.mp4 --base 動画素材/黙っている.mp4 --timesheet work/timesheet.json --out 層/seriha_person_v3.mov
+```
+
+黙っている動画の生成プロンプト（MiniMax H3、I2VA）は `skills/cel-layer-anime/SKILL.md` の 10 にあります。
 
 ## 準備
 
@@ -98,6 +105,8 @@ python score_vowel.py --work test_work --fps 30 --lead 0
 | `greenlip/greenlip.py` | グリーン抜き、口と目の計測、口のコマ選び、タイムシート、セル方式の合成 |
 | `greenlip/make_test.py` / `make_test_vowel.py` | テスト素材（正解ラベル付き）を作る |
 | `greenlip/score_vowel.py` | 母音の割り当ての一致率を出す |
-| `lipsync_mouth.py` | 唇まわりを差し替えた、透過の人物層を書き出す |
+| `lipsync_mouth.py` | 唇まわりを差し替えた、透過の人物層を書き出す（`--base` で黙っている土台に唇とあごを貼る） |
+| `greenlip/avatar.py` | 写真1枚・動画・表情差分から話すキャラを作り、HyperFrames で字幕・名前の帯まで仕上げる。LivePortrait（表情コマ）・Wav2Lip（口の動き）も任意で使える（`greenlip/README.md` の後半） |
+| `greenlip/bridges/` | LivePortrait・Wav2Lip を別の仮想環境で動かすつなぎのスクリプト |
 | `composite.py` | 背景・人物層・声を合成する（位置、色合わせ、影、背景動画のカメラ追従） |
 | `skills/cel-layer-anime/` | Claude Code のスキル |

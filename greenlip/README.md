@@ -76,3 +76,90 @@ python3 greenlip.py render  --audio tts.wav --bg bg.jpg --out out.mp4 --pos 0.7,
 - 最初の1〜2秒は口を閉じて正面を向く、途中で1〜2回まばたきする
 - 撮るときに台詞を声に出して読むと（音声付きで撮ると）、口の位置の自動検出と答え合わせが効く
 - 緑の服・緑の小物は避ける。照明はグリーンにムラが出ないように
+
+---
+
+# avatar.py — 写真1枚 / 動画 / 表情画像セット → 話すキャラ → HyperFrames で仕上げ
+
+## 入力は4通り
+| 入力 | オプション | 口・目の作り方 |
+|---|---|---|
+| 写真1枚 | `--image me.jpg` | 顔の目印から変形で作る(口の開き×横に引く/すぼめる、ま・ば・ぱの閉じ口、まばたき、眉)。モデル不要 |
+| 動画(グリーンバックでも普通の背景でも) | `--video talk.mp4` | フレームを画像化 → 口の開き・形・目を測る → 口の開き6段×形3段×目のマスごとに良いコマを選び、基準コマにそろえてポーズ集にする |
+| 表情差分の画像セット | `--poses dir/` | 画像AIで「口だけ変えて」と作った差分などを同じく測ってポーズ集に |
+| 外部サービスで口パク済みの動画 | `external --talking-video x.mp4` | Veed / MiniMax / LTX-2.3 などの出力を切り抜いて HyperFrames で仕上げるだけ |
+
+アニメ顔など顔の目印が取れないときは `--mouth x,y,w,h --eyes x,y,w,h`。
+
+## 動きの決め方(DevOps Tonight の記事の良いところを取り入れたもの)
+- **口は2つの数値**:開き(閉じ〜大きく、0未満は唇を押しつける)と形(横に引く〜すぼめる)。
+  台詞を読みに変換して音声の響きと照らし合わせ(MiniMax で歌詞を渡すと精度が上がるのと同じ考え方)、
+  あ・い・う・え・お・ん・っ・ま/ば/ぱ行の頭を時間どおりに割り当てる → 声の大きさで開きを調整 → 1コマ先行 → バネでなめらかに移る
+- **ポーズ集は近い2枚だけを混ぜる**(無いものは作らない)
+- **眉**は声の高さ、**うなずき**は強く言い始めた所、**首振り・傾き**はゆっくりした揺れ、
+  **息**は0.25秒以上の休みで吸って話しながら吐く(肩が上下)、**髪**は頭に少し遅れてバネでついていく、**まばたき**は2.5〜5.5秒おきで区切りの直後に寄せる
+- **答え合わせ**:書き出したコマで口の開きを測り、頼んだ値との相関を `check.png` に出す(テストで 0.91〜0.98)
+
+## 出力
+- `char.webm` … 透過のキャラ(HyperFrames の素材)
+- `preview.mp4` … 背景と重ねた確認用
+- `plate.png` … 人物を消した背景(体が揺れても後ろが空かない)
+- `drive.json` / `drive.png` … コマごとの口・眉・うなずき・息・まばたきと、単語・字幕の時間
+- `hf/` … HyperFrames プロジェクト(背景 → 人物の後ろの大見出し → キャラ → 名前の帯・字幕・粒子)
+- `final.mp4` … HyperFrames でレンダリングした完成品
+
+テロップやグラフィックは `hf/index.html` を編集(または Claude に頼む)して `npx hyperframes render` で書き出し直す。
+
+## 使い方
+```bash
+pip install opencv-contrib-python numpy scipy matplotlib pyopenjtalk rembg onnxruntime   # + ffmpeg, Node.js, Chrome
+python avatar.py all --image me.jpg --audio voice.wav --text "こんにちは、今日は…" \
+  --behind "TONIGHT" --name "名前" --role "肩書き" --out work_me
+python avatar.py all --video talk.mp4 --audio tts.wav --text-file script.txt --bg studio.mp4 --out work_v
+python avatar.py external --talking-video veed_out.mp4 --text-file script.txt --bg studio.jpg --out work_ext
+```
+
+## 限界(記事と同じく正直に)
+- 写真1枚の変形なので、首の向きは数度まで、手は動かない、髪は1枚の布のように動く
+- 写真からの口は「描いた口の中(歯・舌)」なので、アップで見ると絵っぽい。リアルさが欲しいときは、画像AIで口差分を作って `--poses` に入れるか、外部サービスの口パクを `external` で取り込む
+- 切り抜きは既定で軽いモデル(u2net)。髪をきれいに抜くなら `--matte birefnet`(メモリ8GB以上推奨)
+- LivePortrait・Wav2Lip は既定では使わない。使うときは下の「LivePortrait / Wav2Lip を使う」を参照(利用条件に注意)
+
+## LivePortrait / Wav2Lip を使う(任意)
+
+記事の作り方に近づけるための追加です。どちらも別の仮想環境で動かし、`avatar.py` からはサブプロセスで呼びます(`bridges/`)。
+
+| 使うもの | オプション | していること |
+|---|---|---|
+| LivePortrait | `prepare --image me.jpg --lp` | 写真1枚から表情のコマを作る(動画は作らない)。口の開き6段 × 形(普通・横に引く・すぼめる・笑う)、まばたき、ま・ば・ぱの閉じ口。できたコマは `lp_poses/` に置き、`--poses` と同じくポーズ集にする。`--lp-full` で眉・首の向きのコマも `lp_extra/` に作る |
+| Wav2Lip | `drive --mouth-driver wav2lip` | 声に合わせて Wav2Lip に口を描かせ(`wav2lip_mouth.mp4`)、**その絵は使わず**、唇のすき間と口の幅だけを測って口の開き・形にする(`wav2lip_measure.json`)。ま・ば・ぱの閉じ口と、声のない所は台詞側の値を残す |
+
+```bash
+# 写真1枚 → LivePortrait の表情コマ → Wav2Lip で測った口の動き → HyperFrames
+python avatar.py all --image me.jpg --lp --audio voice.wav --text "台詞" --mouth-driver wav2lip --out work_lp
+# 動画から作るポーズ集を、Wav2Lip の口の動きで動かす
+python avatar.py all --video talk.mp4 --audio voice.wav --text "台詞" --mouth-driver wav2lip --out work_w2l
+```
+
+### 入れ方(Windows・CPU で動作確認)
+```bash
+git clone --depth 1 https://github.com/KwaiVGI/LivePortrait.git ~/tools/LivePortrait
+git clone --depth 1 https://github.com/Rudrabha/Wav2Lip.git ~/tools/Wav2Lip
+py -3.10 -m venv ~/.venvs/talkhead
+~/.venvs/talkhead/Scripts/python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+~/.venvs/talkhead/Scripts/python -m pip install "numpy<2" pyyaml opencv-python scipy imageio imageio-ffmpeg tqdm rich ffmpeg-python onnx onnxruntime scikit-image tyro pykalman pillow librosa soundfile numba huggingface_hub gdown
+# LivePortrait の重み(公式 Hugging Face)
+cd ~/tools/LivePortrait/pretrained_weights && ~/.venvs/talkhead/Scripts/python -c "from huggingface_hub import snapshot_download; snapshot_download('KwaiVGI/LivePortrait', local_dir='.', allow_patterns=['liveportrait/*','insightface/*'])"
+# Wav2Lip の顔検出と重み(公式 README のリンク。今の配布は TorchScript の Wav2Lip-SD-NOGAN.pt / -GAN.pt)
+curl -L -o ~/tools/Wav2Lip/face_detection/detection/sfd/s3fd.pth https://www.adrianbulat.com/downloads/python-fan/s3fd-619a316812.pth
+cd ~/tools/Wav2Lip/checkpoints && ~/.venvs/talkhead/Scripts/python -m gdown --folder https://drive.google.com/drive/folders/153HLrqlBNxzZcHi17PEvP09kkAfzRshM
+```
+場所を変えたときは `--lp-dir` `--w2l-dir` `--w2l-ckpt` `--tools-python`(または環境変数 `LIVEPORTRAIT_DIR` `WAV2LIP_DIR` `TALKHEAD_PYTHON`)で指定します。
+GPU が無くても動きます(2026-12-03 に Windows・CPU で確認。LivePortrait は表情コマ29枚で約3分、Wav2Lip は5秒の台詞で約30秒)。
+
+**注意**: Wav2Lip は本物の声で試すこと(`make_test_vowel.py` の機械合成の母音にはほとんど反応しない)。Wav2Lip の口はぼやけるので、唇の目印のすき間と口のまわりの暗さを足して3コマでならして測っている。
+
+### 利用条件(必ず確認)
+- **Wav2Lip** の公開モデルは LRS2 で学習されており、**研究・個人・非商用に限る**と明記されています。販売物・依頼の仕事には使わないでください(商用は sync.so の有料版)
+- **LivePortrait** のコードは MIT ですが、顔検出に使う InsightFace のモデル(buffalo_l)は非商用の条件です。商用で使う前に各モデルの条件を確認してください
+- 既定(`--lp` なし、`--mouth-driver rules`)はどちらも使いません
