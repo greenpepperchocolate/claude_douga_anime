@@ -313,7 +313,7 @@ class FaceRig:
             du, dv, gtop, gbot, Wm, o = self._mouth_field(jaw, shape)
             dxx += du * c - dv * s; dyy += du * s + dv * c
         bdv = self._brow_field(brow); dyy += bdv
-        warped = cv2.remap(crop, self.xx - dxx - bx0, self.yy - dyy - by0, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        warped = cv2.remap(crop, self.xx - dxx - bx0, self.yy - dyy - by0, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
         if mouth and o > 0.6:
             warped = self._paint_mouth(warped, gtop, gbot, Wm, o, jaw)
         if blink > 0.02:
@@ -423,14 +423,19 @@ class BodyRig:
     def warp(self, img, yaw=0.0, nod=0.0, roll=0.0, breath=0.0, hair=(0.0, 0.0)):
         fw = self.fw
         yaw_px, nod_px = yaw * fw * .012, nod * fw * .012
-        dx = self.w_head * yaw_px * (0.35 + 0.65 * self.w_fc)            # 鼻のほうが耳より大きく動く
-        dy = self.w_head * nod_px * (0.4 + 0.6 * self.w_fc)
+        if os.environ.get("AVATAR_RIGIDHEAD", "1") != "0":
+            # 2026-12-05 ユーザー指摘「髪が変に動く」: 鼻を耳・髪の 3 倍動かすと、顔が髪の中で滑って見えた → 頭は一体で動かす
+            dx = self.w_head * yaw_px; dy = self.w_head * nod_px
+        else:
+            dx = self.w_head * yaw_px * (0.35 + 0.65 * self.w_fc)            # 鼻のほうが耳より大きく動く
+            dy = self.w_head * nod_px * (0.4 + 0.6 * self.w_fc)
         r = math.radians(roll)
         dx += self.w_head * (-r * (self.yy - self.neck[1]))
         dy += self.w_head * (r * (self.xx - self.neck[0]))
         dy -= breath * fw * .03 * self.w_breath
-        dx += self.w_hair * hair[0]; dy += self.w_hair * hair[1]
-        return cv2.remap(img, self.xx - dx, self.yy - dy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+        hs = float(os.environ.get("AVATAR_HAIRLAG", "0.3"))           # 髪の遅れ(1 で以前と同じ)
+        dx += hs * self.w_hair * hair[0]; dy += hs * self.w_hair * hair[1]
+        return cv2.remap(img, self.xx - dx, self.yy - dy, cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
 
 
 # =====================================================================================
@@ -558,6 +563,9 @@ def build_library(args, rows, out):
         if cell not in pick or score < pick[cell][0]:
             pick[cell] = (score, k)
     keep = sorted({bi} | {k for _, k in pick.values()})
+    if fixed:                                             # LivePortrait のコマ: 狙って作ったものなので全部使い、測り直す
+        keep = list(range(len(rows)))
+        jaw, shape, blink = lp_labels(rows, jaw, shape, blink)
     with open(os.path.join(out, "scores.json"), "w", encoding="utf-8") as f:
         json.dump([dict(src=r["name"], jaw=round(float(jaw[i]), 3), shape=round(float(shape[i]), 3), eye=round(float(e_ratio[i]), 3),
                         stable=bool(ok[i]), pose_err=round(float(pe[i]), 3)) for i, r in enumerate(rows)], f, indent=0)
@@ -566,11 +574,64 @@ def build_library(args, rows, out):
     for k in keep:
         al = align_to(rows[k], base)
         fn = f"p{len(lib):03d}.png"; imwrite(os.path.join(ldir, fn), al)
-        lib.append(dict(file=fn, src=rows[k]["name"], jaw=round(float(jaw[k]), 3), shape=round(float(shape[k]), 3), blink=bool(blink[k])))
+        lib.append(dict(file=fn, src=rows[k]["name"], jaw=round(float(jaw[k]), 3), shape=round(float(shape[k]), 3), blink=bool(blink[k]),
+                        eye=round(float(e_ratio[k]), 3)))
     with open(os.path.join(ldir, "library.json"), "w", encoding="utf-8") as f:
         json.dump(lib, f, ensure_ascii=False, indent=1)
     log(f"ポーズ集: {len(lib)} 枚(口の開き {jaw[keep].min():.2f}〜{jaw[keep].max():.2f}, まばたき {int(blink[keep].sum())} 枚) 基準={base['name']}")
     return [base] + [rows[k] for k in keep if k != bi]
+
+
+LP_SHAPE = {"n": 0.0, "i": 0.6, "s": 0.3, "u": -0.7, "o": -0.35}
+
+
+def mp_lip_gap(img):
+    """MediaPipe の唇の内側の点(13, 14)のすき間 ÷ 目尻の間。測れないときは None"""
+    try:
+        import mediapipe as mp
+        from mediapipe.tasks import python as mpt
+        from mediapipe.tasks.python import vision
+    except Exception:
+        return None
+    model = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "face_landmarker.task")
+    if not os.path.exists(model):
+        return None
+    if not hasattr(mp_lip_gap, "det"):
+        opt = vision.FaceLandmarkerOptions(base_options=mpt.BaseOptions(model_asset_buffer=open(model, "rb").read()), num_faces=1)
+        mp_lip_gap.det = vision.FaceLandmarker.create_from_options(opt)
+    rgb = cv2.cvtColor(np.ascontiguousarray(img[..., :3]), cv2.COLOR_BGR2RGB)
+    r = mp_lip_gap.det.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
+    if not r.face_landmarks:
+        return None
+    P = np.array([[q.x * rgb.shape[1], q.y * rgb.shape[0]] for q in r.face_landmarks[0]])
+    return float(np.linalg.norm(P[13] - P[14]) / np.linalg.norm(P[33] - P[263]))
+
+
+def lp_labels(rows, jaw, shape, blink):
+    """LivePortrait のコマの 開き・形・まばたき を付け直す。
+    形は作ったときの種類(普通・横に引く・すぼめる・笑う)。開きは唇の内側のすき間を MediaPipe で測る
+    (68点の測り方では、歯が見えると開き 0、口を開けると幅が狭まって全部「すぼめる」になっていた)"""
+    jaw, shape, blink = jaw.copy(), shape.copy(), blink.copy()
+    gaps = [mp_lip_gap(r["rgba"]) for r in rows]
+    names = [r["name"] for r in rows]
+    if all(g is not None for g in gaps):
+        g = np.array(gaps); g0 = g[next(k for k, n in enumerate(names) if n.startswith(BASE_POSE))]
+        m5 = [g[k] for k, n in enumerate(names) if n.startswith("m5")]
+        top = max(m5) if m5 else g.max()
+        jaw = np.clip((g - g0) / max(top - g0, 1e-6), 0, 1.2)
+    else:
+        log("※ MediaPipe が使えないので、開きは作ったときの段階から決めます")
+        jaw = np.array([(int(n[1]) + (0.5 if n[2:3] == "h" else 0)) / 5 if n[:1] in "mb" and n[1:2].isdigit() else 0.0 for n in names])
+    for k, n in enumerate(names):
+        if n.startswith(BASE_POSE):
+            jaw[k], shape[k], blink[k] = 0.0, 0.0, False
+        elif n.startswith("mbp"):
+            jaw[k], shape[k], blink[k] = -0.3, 0.0, False
+        elif n[:1] == "m" and "_" in n:
+            shape[k], blink[k] = LP_SHAPE.get(n.split("_")[1][:1], 0.0), False
+        elif n[:1] == "b":
+            shape[k], blink[k] = 0.0, True
+    return jaw, shape, blink
 
 
 def align_to(row, base):
@@ -584,7 +645,7 @@ def align_to(row, base):
         M = np.float32([[1, 0, -dx * 4], [0, 1, -dy * 4]])
     if M is None:
         M = np.float32([[1, 0, 0], [0, 1, 0]])
-    return cv2.warpAffine(rgba, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+    return cv2.warpAffine(rgba, M, (W, H), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
 
 
 def save_base(out, img, rgba, rig, meta):
@@ -615,15 +676,23 @@ def text_states_words(text):
     import pyopenjtalk
     njd = pyopenjtalk.run_frontend(text)
     words, st = [], [("SIL", True, False, -1)]
+    cons = [None]          # ループ6: 各状態の直前の子音(ま・ば・ぱ以外。M は自分が状態になる)。母音の間の口の閉じに使う
+    pend = None
     for w in njd:
         s = w["string"]
         if all(ch in PUNCT for ch in s):
             if st[-1][0] != "SIL":
-                st.append(("SIL", True, False, -1))
+                st.append(("SIL", True, False, -1)); cons.append(None)
             continue
         wi = len(words); words.append(s)
+        # 2026-12-05 ユーザー「8 秒くらいの どうぞ あたりがおかしい」: 台詞に読点がなくても、声では単語の間で息継ぎ(無音)が
+        # 入ることがある(どうぞ|0.2秒|よろしく)。区切りが無いと よろし の母音が どうぞ と無音に押し込まれ、約 4 拍ずれていた。
+        # 単語の間に「省略できる無音」を置き、無音があればそこに割り当てる
+        if os.environ.get("AVATAR_WORDPAUSE", "1") != "0" and wi > 0 and st[-1][0] != "SIL":
+            st.append(("SILW", True, False, -1)); cons.append(None)
         ph = pyopenjtalk.g2p(s).split()
         for p in ph:
+            n0 = len(st)
             if p.lower() in G.VOWELS:
                 st.append((p.lower(), False, p.isupper(), wi))
             elif p == "N":
@@ -634,8 +703,14 @@ def text_states_words(text):
                 st.append(("M", True, False, wi))
             elif p == "pau" and st[-1][0] != "SIL":
                 st.append(("SIL", True, False, -1))
+            elif p not in ("pau", "sil"):
+                pend = p; continue
+            if len(st) > n0:
+                cons.append(pend if st[-1][0] in G.VOWELS else None)
+            pend = None
     if st[-1][0] != "SIL":
-        st.append(("SIL", True, False, -1))
+        st.append(("SIL", True, False, -1)); cons.append(None)
+    text_states_words.cons = cons
     return st, words
 
 
@@ -716,11 +791,15 @@ def lp_grid(full=False):
     g = [dict(name=BASE_POSE)]
     opens = [0, 20, 40, 60, 85, 110]
     shapes = {"n": {}, "i": dict(grin=8), "u": dict(purse=12), "s": dict(smile=0.7)}
+    fine = os.environ.get("AVATAR_LP_FINE", "1") != "0"
+    if fine:
+        shapes["o"] = dict(purse=6)            # ループ6: 「う」(目標 -.2)・「お」の近くの形。普通(0)とすぼめる(-.7)しか無かった
     for k, o in enumerate(opens):
         for sk, sp in shapes.items():
-            if k == 0 and sk == "n":
-                continue
-            g.append(dict(name=f"m{k}_{sk}", lip_open=o, **sp))
+            if not (k == 0 and sk == "n"):            # m0_n は元の写真(000_base)と同じ
+                g.append(dict(name=f"m{k}_{sk}", lip_open=o, **sp))
+            if fine and k + 1 < len(opens):    # ループ6: 段の間(実測 .12〜.23 空いていた)に中間の開き
+                g.append(dict(name=f"m{k}h_{sk}", lip_open=(o + opens[k + 1]) / 2, **sp))
     for k, o in enumerate(opens[:4]):
         g.append(dict(name=f"b{k}_n", lip_open=o, eye=0.0))           # まばたき(口の開き別)
     g.append(dict(name="mbp", lip_open=-45))                          # ま・ば・ぱ の唇を押しつけた口
@@ -742,9 +821,24 @@ def liveportrait_poses(args, img):
     gfile = os.path.join(args.out, "lp_grid.json")
     with open(gfile, "w", encoding="utf-8") as f:
         json.dump(grid, f, ensure_ascii=False, indent=0)
-    log(f"LivePortrait で表情コマを {len(grid)} 枚作ります(CPU では1枚数秒)")
-    run_bridge(args, "lp_poses.py", ["--lp-dir", tool_dir(args.lp_dir, "LIVEPORTRAIT_DIR", "~/tools/LivePortrait"),
-                                     "--image", src, "--grid", gfile, "--out", out, "--scale", args.lp_scale])
+    # 同じ写真・同じコマの一覧・同じ切り出しなら、前に作ったコマを使い回す(CPU で数分かかるため)
+    import hashlib
+    key = hashlib.sha1(cv2.imencode(".png", img)[1].tobytes() + json.dumps(grid, sort_keys=True).encode()
+                       + str(args.lp_scale).encode()).hexdigest()[:16]
+    cache = os.path.join(os.path.expanduser("~"), ".cache", "avatar_lp", key)
+    names = [g["name"] + ".png" for g in grid]
+    if all(os.path.exists(os.path.join(cache, n)) for n in names):
+        for n in names:
+            shutil.copy2(os.path.join(cache, n), os.path.join(out, n))
+        log(f"LivePortrait: 前に作った表情コマ {len(grid)} 枚を使います({cache})")
+    else:
+        log(f"LivePortrait で表情コマを {len(grid)} 枚作ります(CPU では1枚数秒)")
+        run_bridge(args, "lp_poses.py", ["--lp-dir", tool_dir(args.lp_dir, "LIVEPORTRAIT_DIR", "~/tools/LivePortrait"),
+                                         "--image", src, "--grid", gfile, "--out", out, "--scale", args.lp_scale])
+        os.makedirs(cache, exist_ok=True)
+        for n in names:
+            if os.path.exists(os.path.join(out, n)):
+                shutil.copy2(os.path.join(out, n), os.path.join(cache, n))
     if args.lp_full:                                       # 確認用のコマはポーズ集に入れない
         xd = os.path.join(args.out, "lp_extra"); os.makedirs(xd, exist_ok=True)
         for g in grid:
@@ -815,8 +909,242 @@ def wav2lip_mouth(args, n, fps):
     return jaw, shape
 
 
+# ポーズ集(LivePortrait)を選ぶための目標。開きはポーズ集と同じ目盛り(閉じ 0 〜 いちばん大きく開いた口 1)
+POSE_CENTER = {"a": .68, "i": .25, "u": .21, "e": .45, "o": .52, "N": .06, "M": 0.0, "CL": 0.0, "SIL": 0.0}
+# 形(+ 横に引く / - すぼめる)。日本語の「う」は唇の突き出しが弱いので -0.20、「お」は丸めて -0.55
+SHAPE_CENTER = {"a": 0.0, "i": 0.6, "u": -0.20, "e": 0.45, "o": -0.55}
+# 2026-12-05 ユーザー指摘「母音が合っていない」: う の目標 -0.20 は普通の口(0)に近く、う の 17 コマ中 16 コマが普通の口だった。
+# う はすぼめた系列(-0.7)、お は丸い系列(-0.35)を目標にする
+if os.environ.get("AVATAR_VSHAPE2", "1") != "0":
+    SHAPE_CENTER.update(u=-0.70, o=-0.35)
+
+
+# ループ6: 母音と母音の間の子音で口が少し閉じる(閉じの目標の開き, 形。None は形を変えない)。
+# さ・た・な行は歯が近づくので強く、か・は行は弱く、わ・ふ はすぼめる。ま・ば・ぱ は別に M として必ず閉じる
+CONS_DIP = {"k": (.38, None), "g": (.38, None), "h": (.36, None), "f": (.22, -.5), "s": (.14, .3), "z": (.16, .3),
+            "j": (.16, .2), "c": (.15, .2), "t": (.18, None), "d": (.18, None), "n": (.2, None), "r": (.28, None),
+            "y": (.26, .2), "w": (.18, -.55), "v": (.22, -.3)}
+
+
+# 拍ごとのすぼめ(モード3): 前後の母音の小さいほうの開きに対する、子音の 1 コマの開きの割合
+MORA_DIP = {"s": .45, "z": .45, "t": .45, "d": .45, "n": .45, "c": .45, "j": .45, "k": .65, "g": .65, "h": .65,
+            "r": .6, "y": .6, "w": .5, "f": .5, "v": .5}
+
+
+# 2026-12-05 ユーザー「母音に対して唇の動きの頻度が合っていない、早すぎて回数が多い」: 口の形の系列は母音で 1 つに決め、
+# 母音が変わる所でだけ替える(以前は い・え が i⇔s、あ が n⇔o などコマごとに入れ替わり、313 コマで 73 回替わっていた)
+VOWEL_FAMILY = {"a": "n", "i": "i", "e": "i", "u": "u", "o": "o", "N": "n", "SIL": "n"}
+
+
+def vowel_families(labels, L):
+    lab = list(labels[L:]) + ["SIL"] * L
+    out, prev = [], "n"
+    for l in lab:
+        f = VOWEL_FAMILY.get(l)
+        if f is None:                      # CL・M などは前の母音の形のまま
+            f = prev
+        if l in "aiueo":
+            prev = f
+        out.append(f)
+    # 2026-12-05 ユーザー「5 秒以降は早すぎて合っていない」: 早口の 2 コマ以下の母音(さつ の つ、ます の す など無声化しやすい音)で
+    # 形を毎回替えると 0.5 秒に 5 回替わっていた。短い い・う は形を替えず、前の母音の形のまま(開きの変化だけで見せる)。あ・え・お は短くても形を出す
+    mn = int(os.environ.get("AVATAR_FAMMIN", "3"))
+    if mn > 1:
+        n = len(lab); t = 0; prevf = None
+        while t < n:
+            j = t
+            while j + 1 < n and lab[j + 1] == lab[t]:
+                j += 1
+            if lab[t] in "aiueo":
+                if j - t + 1 < mn and prevf is not None and lab[t] in "iu":     # 弱くなるのは い・う だけ
+                    for k in range(t, j + 1):
+                        out[k] = prevf
+                    # 後ろの CL・M など(前の母音の形を引き継ぐ所)も合わせる
+                    k = j + 1
+                    while k < n and lab[k] not in "aiueo" and VOWEL_FAMILY.get(lab[k]) is None:
+                        out[k] = prevf; k += 1
+                else:
+                    prevf = out[t]
+            t = j + 1
+    return out
+
+
+def pose_targets(labels, L, lv, wj, ws, onset=None):
+    """母音ごとの基準の開き + Wav2Lip で測った「同じ母音の中での強弱」(±0.12)。上限 0.80。
+    (以前は Wav2Lip の開きを台詞の中で 0〜1.1 に引き伸ばしていたので、普通の声でも最大の口になっていた)
+    閉じ: ま・ば・ぱ(M) は必ず閉じ口。無音は 3 コマ以上続く SIL だけ閉じ、短い SIL は前後をつなぐ"""
+    n = len(labels)
+    lab = np.array(list(labels[L:]) + ["SIL"] * L)
+    jt = np.array([POSE_CENTER.get(l, 0.0) for l in lab], float)
+    st = np.array([SHAPE_CENTER.get(l, 0.0) for l in lab], float)
+    vow = np.isin(lab, list("aiueo"))
+    if wj is not None and vow.sum() >= 5:
+        wj = np.asarray(wj, float)[:n]; ws = np.asarray(ws, float)[:n]
+        scale = max(np.percentile(wj[vow], 90) - np.percentile(wj[vow], 10), 1e-6)
+        for v in "aiueo":
+            m = lab == v
+            if m.sum() >= 5:
+                delta = np.clip((wj[m] - np.median(wj[m])) / scale, -1, 1)
+                jt[m] = np.clip(POSE_CENTER[v] + 0.12 * delta, 0, 0.80)
+        # ループ7 指摘2: 母音の中で口が止まる(目標がほぼ一定)。母音のひと続きの区間ごとの中央値からの差を、
+        # 母音の中の差どうしの幅(p90-p10、下限は今の幅の .30)で割って、区間の中でも開きが動くようにする
+        vgain = float(os.environ.get("AVATAR_VGAIN", "0"))
+        if vgain > 0:
+            segs, k = [], 0
+            while k < n:
+                if not vow[k]:
+                    k += 1; continue
+                j = k
+                while j + 1 < n and lab[j + 1] == lab[k]:
+                    j += 1
+                if j - k + 1 >= 3:
+                    segs.append((k, j + 1))
+                k = j + 1
+            if segs:
+                dd = np.concatenate([wj[a:b] - np.median(wj[a:b]) for a, b in segs])
+                sc2 = max(np.percentile(dd, 90) - np.percentile(dd, 10), 0.30 * scale, 1e-6)
+                for a, b in segs:
+                    v = lab[a]
+                    x = np.clip((wj[a:b] - np.median(wj[a:b])) / sc2, -1, 1)
+                    jt[a:b] = np.clip(POSE_CENTER[v] + vgain * x, 0, 0.80)
+        # 幅の補正は「同じ母音のひと続きの区間の中央値からの差」だけ(全体の幅の癖を形に持ち込まない)
+        k = 0
+        while k < n:
+            if not vow[k]:
+                k += 1; continue
+            j = k
+            while j + 1 < n and lab[j + 1] == lab[k]:
+                j += 1
+            seg = slice(k, j + 1)
+            st[seg] = np.clip(st[seg] + 0.08 * np.clip(ws[seg] - np.median(ws[seg]), -1, 1), -0.7, 0.6)
+            k = j + 1
+    # 短い SIL(3コマ未満)は前後の値を線でつなぐ(弱い所で一瞬閉じて開き直さない)
+    k = 0
+    while k < n:
+        if lab[k] != "SIL":
+            k += 1; continue
+        j = k
+        while j + 1 < n and lab[j + 1] == "SIL":
+            j += 1
+        if j - k + 1 < 3 and k > 0 and j < n - 1:
+            for q in range(k, j + 1):
+                f = (q - k + 1) / (j - k + 2)
+                jt[q] = jt[k - 1] * (1 - f) + jt[j + 1] * f; st[q] = st[k - 1] * (1 - f) + st[j + 1] * f
+        k = j + 1
+    close = lab == "M"
+    # 先回り: 人の口は声が出る少し前から開き始め、声が終わってもすぐには閉じない。
+    # 開くときは 1 コマ先の目標の半分を先取りし(lead の 1 コマと合わせて声の約 2 コマ前から。2 コマ先まで取ると 100ms 早すぎた)、
+    # 閉じるときは 1 コマ前の値を半分残す(ま・ば・ぱの閉じは除く)
+    ahead = np.maximum(jt, np.concatenate([jt[1:], [0]]) * float(os.environ.get("AVATAR_AHEAD", "0.5")))
+    after = np.maximum(ahead, np.concatenate([[0], jt[:-1]]) * 0.5)
+    jt = np.where(close, jt, after)
+    # ループ7 指摘1: 長い無音(声 <.06 かつ SIL が 3 コマ以上)では、先回り・残りと平滑で開きを持ち込まない
+    longsil = np.zeros(n, bool)
+    if os.environ.get("AVATAR_SILCLOSE", "1") != "0":
+        lvs = np.concatenate([np.asarray(lv, float)[L:n], np.zeros(L)])[:n]
+        q = (lab == "SIL") & (lvs < 0.06)
+        k = 0
+        while k < n:
+            if not q[k]:
+                k += 1; continue
+            j = k
+            while j + 1 < n and q[j + 1]:
+                j += 1
+            if j - k + 1 >= 3:
+                longsil[k:j + 1] = True
+            k = j + 1
+        jt[longsil] = 0.0; st[longsil] = 0.0
+    # 共調音: 口は 1 コマで全開・全閉を往復できない。開きと形の目標を前後 1 コマと 1:2:1 でならす
+    # (1 コマの「あ」で .31→.68→.31 と上下していた)。ま・ば・ぱの閉じはならさない
+    def smooth(x):
+        y = x.copy(); y[1:-1] = 0.25 * x[:-2] + 0.5 * x[1:-1] + 0.25 * x[2:]
+        return y
+    jt = np.where(close, jt, smooth(jt)); st = smooth(st)
+    if longsil.any():                      # 平滑の後も、話しに接する端の 1 コマを除いて閉じを戻す
+        inner = longsil & np.concatenate([[False], longsil[:-1]]) & np.concatenate([longsil[1:], [False]])
+        inner[0] = longsil[0] and (n > 1 and longsil[1]); inner[-1] = longsil[-1] and longsil[-2]
+        jt[inner] = 0.0; st[inner] = 0.0
+    # ループ5 指摘2: 声が強いコマの母音は少し大きく開く(i・u は声があっても開きが閾値ぎりぎりだった)。
+    # 声の大きさは出力コマの時刻のもの(lv は lead=0)を 3 コマでならして使う
+    boost = float(os.environ.get("AVATAR_LOUDBOOST", "0"))
+    if boost > 0:
+        env = np.convolve(np.asarray(lv, float)[:n], np.ones(3) / 3, "same")
+        env = np.concatenate([env, np.zeros(max(0, n - len(env)))])
+        jt = np.where(vow & ~close, np.minimum(jt + boost * np.clip((env - 0.20) / 0.25, 0, 1), 0.80), jt)
+    # 子音のくぼみ: 同じ母音が続く「から」「たら」でも、間の子音で口が少し閉じる(目標が母音ごとの平らな段になり、
+    # 口の絵が 1 秒近く止まっていた)。子音の 1 コマ(新しい母音の 1 コマ前)を閉じの目標まで、母音の 1 コマ目を半分まで
+    dipmode = os.environ.get("AVATAR_CONSDIP", "3")
+    if onset is not None and dipmode != "0":
+        on = list(onset[L:]) + [None] * L
+        for t in range(1, n):
+            c = on[t]
+            if not c or not vow[t] or not (vow[t - 1] or lab[t - 1] == "N"):
+                continue
+            jc, sc = CONS_DIP.get(c[:1], (None, None))
+            if jc is None or jt[t - 1] <= jc:
+                continue
+            if dipmode == "3":
+                # 2026-12-05 ユーザー指摘「1文字に対して一回口を動かす」: 子音で始まる拍は、母音が変わっても必ず一度すぼめる。
+                # 深さは子音の種類で、前後の母音の小さいほうの開きに対する割合
+                r = MORA_DIP.get(c[:1], 0.55)
+                base_ = min(jt[t - 1], jt[t])
+                jc = max(0.04, r * base_)
+                if jt[t - 1] <= jc + 0.03:
+                    continue
+                jt[t - 1] = jc
+                if sc is not None:
+                    st[t - 1] = sc
+                continue
+            if dipmode == "2":
+                # 弱め: 同じ母音が続く所(目標が平らになる所)だけ、閉じの目標との中間まで
+                if lab[t - 1] != lab[t]:
+                    continue
+                jc = 0.5 * (jc + jt[t - 1])
+            jt[t - 1] = jc; jt[t] = min(jt[t], 0.5 * (jc + jt[t]))
+            if sc is not None:
+                st[t - 1] = sc
+    # 「っ」は口をほぼ閉じたまま溜め、「ん」は前の母音の 3 割ほど開けて形は前後の中間(先回りで後ろの母音の開きを持ち込まない)
+    prev_v = None
+    for k in range(n):
+        if lab[k] in "aiueo":
+            prev_v = lab[k]
+        elif lab[k] == "CL":
+            jt[k] = min(jt[k], 0.08)
+        elif lab[k] == "N":
+            jt[k] = min(0.16, max(0.06, 0.35 * POSE_CENTER.get(prev_v, 0.0)))
+            nxt = next((st[q] for q in range(k + 1, n) if lab[q] != "N"), 0.0)
+            prv = next((st[q] for q in range(k - 1, -1, -1) if lab[q] != "N"), 0.0)
+            st[k] = 0.5 * prv + 0.5 * nxt
+    # ループ12 指摘1: 無音から話し始める所は、波形の立ち上がり(出力コマの時刻 t0)より 2 コマ以上前は開けない。
+    # 1 コマ先へのずらしと 1:2:1 のならしが重なって、話し始めだけ 2 コマ(67ms)先に開いていた。1 コマ前は半分まで
+    if os.environ.get("AVATAR_ONSETGATE", "1") != "0":
+        lva = np.concatenate([np.asarray(lv, float)[:n], np.zeros(max(0, n - len(lv)))])
+        for t0 in range(3, n):
+            if lva[t0] < 0.10 or lva[t0 - 3:t0].max() >= 0.06:
+                continue
+            pk = float(jt[t0:t0 + 6].max())
+            for k, g in ((t0 - 3, 0.0), (t0 - 2, 0.0), (t0 - 1, 0.5)):
+                if k >= 0 and not close[k]:
+                    jt[k] = min(jt[k], g * pk)
+    return jt, st, close
+
+
 def drive(args):
     out = args.out; fps = args.fps
+    # ループ6: 声が 0 秒から始まると 1 コマ目から口が開いた動画になる。話し始めまでの無音が head 秒に足りなければ、
+    # 頭に無音を足した声を作業フォルダに作り、以後(Wav2Lip・書き出し・HyperFrames)はそれを使う
+    head_pad = 0.0
+    if getattr(args, "head", 0) > 0:
+        y0, sr0 = G.load_audio(args.audio)
+        a0 = np.abs(np.asarray(y0, float)); thr = 0.05 * (np.percentile(a0, 99.5) + 1e-9)
+        lead_s = (int(np.argmax(a0 > thr)) / sr0) if (a0 > thr).any() else 0.0
+        pad = args.head - lead_s
+        if pad > 0.02:
+            padded = os.path.join(out, "voice_head.wav"); os.makedirs(out, exist_ok=True)
+            ms = int(round(round(pad * fps) / fps * 1000))   # コマの区切りに合わせる(端数だとコマと音の対応が全部ずれる)
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", args.audio, "-af", f"adelay={ms}:all=1", padded], check=True)
+            log(f"声の頭に無音 {ms}ms を足しました(話し始め {lead_s * 1000:.0f}ms → {args.head * 1000:.0f}ms)")
+            args.audio = padded; head_pad = ms / 1000
     y, sr = G.load_audio(args.audio)
     lv0 = G.speech_level(y, sr, fps, lead=0)
     n = int(math.ceil((len(y) / sr + args.tail) * fps))
@@ -825,10 +1153,17 @@ def drive(args):
     C = G.vowel_costs(F, lv)
     text = args.text or (open(args.text_file, encoding="utf-8").read().strip() if args.text_file else None)
     words, word_of = [], np.full(n, -1)
+    onset = None
     if text:
         st, words = text_states_words(text)
-        labels, path = G.viterbi_align([(a, b, c) for a, b, c, _ in st], lv, C, return_path=True)
+        labels, path = G.viterbi_align([(a, b, c) for a, b, c, _ in st], lv, C, return_path=True,
+                                       prior=float(os.environ.get("AVATAR_ALIGN_PRIOR", "0.4")))
+        labels = ["SIL" if l == "SILW" else l for l in labels]
         word_of = np.array([st[j][3] for j in path])
+        cons = getattr(text_states_words, "cons", None)
+        if cons is not None and len(cons) == len(st):
+            # 子音から母音に入るコマ(割り当ての状態が替わり、新しい状態の前に子音がある所)
+            onset = [cons[path[t]] if t > 0 and path[t] != path[t - 1] else None for t in range(len(path))]
         log(f"台詞に合わせて割り当て: {len(words)} 語")
     else:
         log("※ 台詞が無いので、声の響きだけで母音を推定します")
@@ -840,6 +1175,7 @@ def drive(args):
     L = args.lead
     jt = np.concatenate([jt[L:], np.zeros(L)]); stt = np.concatenate([stt[L:], np.zeros(L)])
     mm = np.concatenate([np.array([l == "M" for l in labels])[L:], np.zeros(L, bool)])
+    wj = ws = None
     if args.mouth_driver == "wav2lip":
         wj, ws = wav2lip_mouth(args, n, fps)
         if wj is not None:
@@ -849,6 +1185,18 @@ def drive(args):
             jt = np.where(quiet, 0.0, wj); stt = np.where(quiet, 0.0, ws)
     jaw = spring(jt, fps, 9.0, 0.9); shape = spring(stt, fps, 6.0, 1.0)
     jaw = np.where(mm, np.minimum(jaw, -0.12), jaw)
+    jaw_t, shape_t, close_t = pose_targets(labels, L, lv, wj, ws, onset)
+    if os.environ.get("AVATAR_TRAJ", "1") != "0":
+        # 2026-12-05 ユーザー「かくかく動かさない」「人が目で見て違和感のない範囲で 1 コマを変える」/ Codex ループ15 指摘1:
+        # 開きの目標を、1 コマの変化 V・加速度 A の上限つきの滑らかな曲線にする。V・A は話す見本映像(MiniMax)の唇の
+        # 1 コマの変化 P99〜最大 を口の画像の開きの単位に直した値(.15 / .12)
+        from mouth_traj import solve as traj_solve, check as traj_check
+        V = float(os.environ.get("AVATAR_TRAJ_V", "0.15")); A = float(os.environ.get("AVATAR_TRAJ_A", "0.12"))
+        w_ = np.where(close_t, 30.0, 1.0)
+        g_ = traj_solve(np.where(close_t, 0.0, jaw_t), w_, V, A)
+        close_t = np.asarray(close_t, bool) & (g_ < 0.06)          # 閉じ口のポーズは曲線が閉じに届いたコマだけ
+        log(f"口の曲線: {traj_check(g_, V, A)}")
+        jaw_t = g_
     speaking = ema((lv > 0.08).astype(float), 0.15)
     # 眉: 声が高いところで上がる
     f0 = pitch_track(y, sr, fps, lv)
@@ -860,11 +1208,13 @@ def drive(args):
     nod = np.zeros(n); last = -999
     dlv = np.diff(lv, prepend=0)
     for k in range(2, n - 2):
-        if dlv[k] > 0.12 and lv[k:k + 4].max() > 0.55 and k - last > 0.6 * fps:
-            amp = 1.2 + 1.6 * lv[k:k + 4].max()
-            for j in range(14):
+        # 2026-12-05 ユーザー指摘「髪が変に動く」: 0.6 秒ごとに 0.17 秒で上下していた → 1.5 秒以上あけ、小さく、0.4 秒かけて
+        gap_s, a_sc, rise = (1.5, 0.5, 12) if os.environ.get("AVATAR_CALMHEAD", "1") != "0" else (0.6, 1.0, 5)
+        if dlv[k] > 0.12 and lv[k:k + 4].max() > 0.55 and k - last > gap_s * fps:
+            amp = a_sc * (1.2 + 1.6 * lv[k:k + 4].max())
+            for j in range(rise + 9):
                 if k + j < n:
-                    nod[k + j] += amp * (math.sin(math.pi * j / 5) if j < 5 else -0.25 * math.sin(math.pi * (j - 5) / 9))
+                    nod[k + j] += amp * (math.sin(math.pi * j / rise) if j < rise else -0.25 * math.sin(math.pi * (j - rise) / 9))
             last = k
     nod = ema(nod, 0.5)
     # 首振り・傾き: ゆっくりした揺れ(話している間は少し大きく)
@@ -874,6 +1224,13 @@ def drive(args):
         return sum(amp / (i + 1) * np.sin(2 * math.pi * f * t + r.uniform(0, 6.3)) for i, f in enumerate([0.13, 0.29, 0.53]))
     yaw = wander(2.4, args.seed) * (0.5 + 0.5 * speaking)
     roll = wander(1.2, args.seed + 1) * (0.5 + 0.5 * speaking)
+    # 2026-12-05 ユーザー指摘「首が横に揺れているのがおかしい」: 首振りは頭を横に平行移動して描くので、首の上を頭が
+    # 横に滑って見えた(±4 → 顔の幅の ±5%)。横の移動は 15%、傾きは 50% にする(うなずき・呼吸はそのまま)
+    yaw = yaw * float(os.environ.get("AVATAR_YAWSC", "0.15"))
+    # 2026-12-05 ユーザー指摘「顔が上下に少し動いていておかしい」: うなずきも頭を首の上で縦に平行移動して描くので
+    # ずれて見えた(47 で 1080p 換算 ±7px)。うなずきは 25%、呼吸(上半身ごと)は 50% にする
+    NODSC = float(os.environ.get("AVATAR_NODSC", "0.25"))
+    roll = roll * float(os.environ.get("AVATAR_ROLLSC", "0.5"))
     nod += wander(0.8, args.seed + 2)
     # 息: 区切り(0.25秒以上の休み)で吸い、話しながら吐く
     sil = np.array([l in ("SIL",) for l in labels]) | (lv < 0.05)
@@ -911,10 +1268,13 @@ def drive(args):
             a, b = word_t.get(int(w), (k_, k_)); word_t[int(w)] = (min(a, k_), max(b, k_))
     wlist = [dict(text=words[i], start=round(word_t[i][0] / fps, 3), end=round((word_t[i][1] + 1) / fps, 3)) for i in sorted(word_t)]
     lines = split_lines(text, wlist) if text else []
-    d = dict(fps=fps, n=n, duration=n / fps, audio=os.path.abspath(args.audio), text=text, labels=labels,
+    d = dict(fps=fps, n=n, duration=n / fps, audio=os.path.abspath(args.audio), head_pad=head_pad, text=text, labels=labels,
              jaw=jaw.round(3).tolist(), shape=shape.round(3).tolist(), blink=blink.round(3).tolist(), brow=brow.round(3).tolist(),
-             yaw=yaw.round(3).tolist(), nod=nod.round(3).tolist(), roll=roll.round(3).tolist(), breath=lungs.round(3).tolist(),
-             level=lv.round(3).tolist(), words=wlist, lines=lines)
+             yaw=yaw.round(3).tolist(), nod=(nod * NODSC).round(3).tolist(), roll=roll.round(3).tolist(),
+             breath=(lungs * float(os.environ.get("AVATAR_BREATHSC", "0.5"))).round(3).tolist(),
+             level=lv.round(3).tolist(), words=wlist, lines=lines,
+             jaw_t=jaw_t.round(3).tolist(), shape_t=shape_t.round(3).tolist(), close_t=close_t.tolist(),
+             fam_t=vowel_families(labels, L))
     with open(os.path.join(out, "drive.json"), "w", encoding="utf-8") as f:
         json.dump(d, f, ensure_ascii=False)
     drive_chart(d, os.path.join(out, "drive.png"))
@@ -969,14 +1329,64 @@ def drive_chart(d, path):
 #  render
 # =====================================================================================
 class Library:
-    def __init__(self, out):
+    def __init__(self, out, base=None, rig=None):
         ldir = os.path.join(out, "library")
         self.items = json.load(open(os.path.join(ldir, "library.json"), encoding="utf-8"))
         self.imgs = [imread(os.path.join(ldir, it["file"]), cv2.IMREAD_UNCHANGED) for it in self.items]
         self.open = [i for i, it in enumerate(self.items) if not it["blink"]]
         self.blinks = [i for i, it in enumerate(self.items) if it["blink"]]
+        # LivePortrait のポーズ集は「口とあご・目のまわりだけを元の写真に貼る」「混ぜずに1枚」で使う
+        self.lp = base is not None and any(it["src"].startswith(BASE_POSE) for it in self.items)
+        if self.lp:
+            self._setup_lp(base, rig)
+
+    def _setup_lp(self, base, rig):
+        self.base = base
+        H, W = base.shape[:2]
+        ml, mr = rig["mouth_l"], rig["mouth_r"]; mw = float(np.linalg.norm(mr - ml)); mc = (ml + mr) / 2
+        top = float(rig["nose"][1]) + mw * .12
+        bot = float(rig["chin"][1]) + mw * .35          # 口を開けるとあごが下がるので、あご先の下まで覆う
+        m = np.zeros((H, W), np.uint8)
+        cv2.ellipse(m, (int(mc[0]), int((top + bot) / 2)), (int(mw * 1.0), int((bot - top) / 2)), 0, 0, 360, 255, -1)
+        m0 = m.copy()                          # 色合わせの帯は楕円の外で取る(広げた範囲の外は首・襟・髪にかかる)
+        # ループ11 指摘1: 大きく開くとポーズのあご先は口幅の .25、下あごは .12 下がるのに、楕円は下あごの左右に届かず
+        # あごの輪郭が元の写真のまま残っていた。あごの輪郭(68点の 3〜13)を口の中心から外へ広げた下顔面も貼る
+        if os.environ.get("AVATAR_JAWMASK", "0") != "0" and rig.get("src") == "lm" and rig.get("pts") is not None:
+            pts = np.float32(rig["pts"])
+            jaw = pts[3:14]
+            jaw = mc + (jaw - mc) * 1.12 + np.float32([0, mw * .30])          # 輪郭の外(首側)まで
+            poly = np.vstack([[jaw[0][0], top], jaw, [jaw[-1][0], top]]).astype(np.int32)
+            cv2.fillPoly(m, [poly], 255)
+        hard = m > 0
+        self.mmask = cv2.GaussianBlur(m.astype(np.float32) / 255, (0, 0), mw * .10)[..., None]
+        e = np.zeros((H, W), np.uint8)
+        for ep in rig["eyes"]:
+            c = ep.mean(0); ew = float(np.ptp(ep[:, 0])) + 1
+            cv2.ellipse(e, (int(c[0]), int(c[1])), (int(ew * .9), int(ew * .6)), 0, 0, 360, 255, -1)
+        self.emask = cv2.GaussianBlur(e.astype(np.float32) / 255, (0, 0), mw * .06)[..., None]
+        # 色の差をならす: 口の範囲の外側の輪(肌)で、元の写真との差の中央値を足す
+        r = int(mw * .25) | 1
+        ring = (cv2.dilate(m0, np.ones((r, r), np.uint8)) > 0) & ~(m0 > 0) & (base[..., 3] > 200)
+        ref = base[..., :3].astype(np.float32)
+        self.fixed = []
+        for im in self.imgs:
+            f = im.astype(np.float32)
+            ok = ring & (im[..., 3] > 200)
+            if ok.sum() > 50:
+                f[..., :3] += np.median(ref[ok] - f[..., :3][ok], axis=0)
+            self.fixed.append(np.clip(f + .5, 0, 255).astype(np.uint8))
+        self.imgs = None                       # LivePortrait のときは fixed だけ使う(メモリを半分以下に)
+        self.cur, self.hold = None, 0
+        # 口まわりの見た目の差(合成後、check_talk のぱたぱたと同じ範囲・同じ式)。歯の量・口角・明暗の違いもここに入る
+        ec = [ep.mean(0) for ep in rig["eyes"]]; e = float(np.linalg.norm(ec[1] - ec[0])) * 1.25
+        y0, y1, x0, x1 = int(mc[1] - e * .35), int(mc[1] + e * .45), int(mc[0] - e * .45), int(mc[0] + e * .45)
+        y0, x0 = max(0, y0), max(0, x0)
+        self._roi = (y0, y1, x0, x1)
+        self._pd = None
 
     def pick(self, jaw, shape, blink):
+        if self.lp:
+            return self._pick_lp(jaw, shape, blink)
         """一番近い2枚を距離に応じて混ぜる(近いもの同士だけをつなぐので、無いものは作らない)"""
         pool = self.blinks if (blink > 0.5 and self.blinks) else self.open
         d = np.array([math.hypot((self.items[i]["jaw"] - max(jaw, 0)) / 0.15, (self.items[i]["shape"] - shape) / 0.5) for i in pool])
@@ -990,6 +1400,120 @@ class Library:
         img = cv2.addWeighted(self.imgs[pool[o[0]]], 1 - a, self.imgs[pool[o[1]]], a, 0)
         return img, pool[o[0]]
 
+    def plan_lp(self, jt, st, close, geo=None, fam_t=None):
+        """全コマのポーズを動的計画法でまとめて選ぶ(ループ1 の指摘2・4)。
+        となりのコマとは 開きの段が1以内・開きの差 0.31 以内 にしかつながない(閉じ→大きく開いた口へ1コマで跳ばない)。
+        ま・ば・ぱ のコマは 閉じ口(元の写真)か 唇を押しつけた口 だけ"""
+        P = self.open; K = len(P); T = len(jt)
+        J = np.array([self.items[i]["jaw"] for i in P]); S = np.array([self.items[i]["shape"] for i in P])
+        src = [self.items[i]["src"] for i in P]
+        lvl = np.array([int(n[1]) if n[:1] == "m" and n[1:2].isdigit() else 0 for n in src])
+        closed_ok = np.array([n.startswith(BASE_POSE) or n.startswith("mbp") for n in src])
+        # 段は1つずつ(2段まで許すと v8 で跳び・ぱたぱたが3組とも増えた)
+        # 2026-12-05: 1 コマで変えてよい開きの差(上限・急なコスト・定額コスト・補間の制限をまとめて動かす)
+        fj = float(os.environ.get("AVATAR_FASTJ", "0.25"))
+        maxdj = float(os.environ.get("AVATAR_MAXDJ", str(fj)))
+        allowed = (np.abs(J[:, None] - J[None, :]) <= maxdj) | (closed_ok[:, None] & closed_ok[None, :])   # 閉じ口どうし(元の写真⇔唇を押しつけた口)は行き来できる
+        # 切り替えのコスト: 替えるだけで 0.15、口の形(横に引く⇔すぼめる)が大きく変わるほど高く
+        dJ = np.abs(J[:, None] - J[None, :])
+        trans = np.where(allowed, 0.15 * (1 - np.eye(K)) + 0.6 * (np.abs(S[:, None] - S[None, :]) / 0.65) ** 2
+                         + 2.0 * (np.maximum(0, dJ - (fj - 0.03)) / 0.08) ** 2, np.inf)      # 大きな段差は中間のポーズを通す
+        lam = float(os.environ.get("AVATAR_PIXCOST", "0.5"))
+        if lam > 0:
+            y0, y1, x0, x1 = self._roi
+            b0 = self.base[y0:y1, x0:x1, :3].astype(np.float32); m0 = self.mmask[y0:y1, x0:x1]
+            C = [b0 if self.items[i]["src"].startswith(BASE_POSE) else b0 * (1 - m0) + self.fixed[i][y0:y1, x0:x1, :3] * m0 for i in P]
+            D = np.array([[float(np.abs(a - b).mean()) for b in C] for a in C])
+            self._pd = D
+            trans = trans + lam * np.maximum(0, (D - 8) / 8)      # 見た目が大きく変わる切り替えは高く(有限なので必要な開閉は選べる)
+        # ループ5 指摘1: 開きの差 .25 を超える 1 コマの切り替えに定額のコスト(.25〜.31 は許されていたが見た目は跳ぶ)
+        jump = float(os.environ.get("AVATAR_JUMPCOST", "2.0"))
+        if jump > 0:
+            trans = trans + jump * (dJ > fj)
+        jt = np.asarray(jt, float); st = np.asarray(st, float); close = np.asarray(close, bool)
+        sw = float(os.environ.get("AVATAR_SHAPEW", "0.6"))
+        U = ((J[None, :] - np.where(close, -0.15, jt)[:, None]) / 0.12) ** 2 + ((S[None, :] - st[:, None]) / sw) ** 2
+        U[close] = np.where(closed_ok[None, :], U[close], np.inf)
+        if fam_t is not None and os.environ.get("AVATAR_FAMLOCK", "1") != "0":
+            pf = np.array([n.split("_")[1][:1] if n[:1] == "m" and "_" in n else "-" for n in src])
+            for t in range(min(T, len(fam_t))):
+                if not close[t]:
+                    U[t] = np.where((pf == fam_t[t]) | (pf == "-"), U[t], np.inf)
+        if geo:
+            fam = np.array([n.split("_")[1][:1] if n[:1] == "m" and "_" in n else "-" for n in src])
+            # ループ9 指摘3: 形の系列をまたぐ切り替えは、外唇の輪郭が近いほど安く(同じ開きでも口角・輪郭が変わって 1 コマで跳ぶ)
+            cw = float(os.environ.get("AVATAR_CONTOURW", "0"))
+            if cw > 0:
+                Cn = [geo.get(i, {}).get("contour") for i in P]
+                dC = np.zeros((K, K))
+                for a in range(K):
+                    for b in range(K):
+                        if fam[a] != fam[b] and Cn[a] is not None and Cn[b] is not None:
+                            dC[a, b] = float(np.sqrt(np.mean(np.sum((Cn[a] - Cn[b]) ** 2, 1))))
+                trans = trans + cw * np.minimum((dC / 0.025) ** 2, 4.0)
+            # ループ9 指摘5: 「い・え」(形の目標が横に引く側)では、同じくらいの開きの中で口角が上がりすぎない(笑い口でない)ポーズを
+            sw2 = float(os.environ.get("AVATAR_SMILEW", "0.2"))
+            if sw2 > 0:
+                Sm = np.array([geo.get(i, {}).get("smile", np.nan) for i in P])
+                ok = ~np.isnan(Sm)
+                for t in range(T):
+                    if close[t] or st[t] < 0.35 or jt[t] < 0.05:
+                        continue
+                    near = ok & (np.abs(J - jt[t]) <= 0.06)
+                    if near.sum() < 2:
+                        continue
+                    s_t = np.percentile(Sm[near], 25)
+                    U[t] = U[t] + np.where(ok, sw2 * np.minimum((np.maximum(0, Sm - s_t) / 0.03) ** 2, 4.0), 0.0)
+        # ループ6 指摘3: 目標が動くコマでは、ポーズの開きの変化が目標の変化に沿うように(替えないほうが安くて口が止まっていた)。
+        # 閉じ・休みには動きを求めない
+        track = float(os.environ.get("AVATAR_TRACK", "0"))
+        dJm = J[None, :] - J[:, None]                                  # i → j の開きの変化
+        def huber(x, d=1.0):
+            a = np.abs(x); return np.where(a <= d, 0.5 * a * a, d * (a - 0.5 * d))
+        D = U[0].copy(); back = np.zeros((T, K), np.int32)
+        for t in range(1, T):
+            c = D[:, None] + trans
+            dj = jt[t] - jt[t - 1]
+            if track > 0 and not close[t] and not close[t - 1] and jt[t] > 0.05 and jt[t - 1] > 0.05 and abs(dj) >= 0.025:
+                c = c + track * huber((dJm - dj) / 0.08)
+            back[t] = np.argmin(c, 0); D = c[back[t], np.arange(K)] + U[t]
+        path = [int(np.argmin(D))]
+        for t in range(T - 1, 0, -1):
+            path.append(int(back[t][path[-1]]))
+        return [P[k] for k in path[::-1]]
+
+    def compose_lp(self, idx, blink):
+        """選んだポーズの口とあごだけを元の写真に貼り、まばたきは目のまわりだけ貼る"""
+        base = self.base.astype(np.float32)
+        img = base if self.items[idx]["src"].startswith(BASE_POSE) else base * (1 - self.mmask) + self.fixed[idx] * self.mmask
+        if self.blinks and blink > 0.15:
+            want = 1 - float(np.clip(blink, 0, 1))
+            e_open = max(1e-6, max(it.get("eye", 1.0) for it in self.items))
+            b = min(self.blinks, key=lambda i: abs(self.items[i].get("eye", 0) / e_open - want))
+            if self.items[b].get("eye", 0) / e_open < 0.85:
+                img = img * (1 - self.emask) + self.fixed[b] * self.emask
+        return np.clip(img + .5, 0, 255).astype(np.uint8), idx
+
+    def _pick_lp(self, jaw, shape, blink):
+        """一番近い1枚を使う(混ぜると唇の位置のずれで二重になる)。切り替えは少し粘らせて、ぱたぱたさせない"""
+        d = np.array([math.hypot((self.items[i]["jaw"] - jaw) / 0.12, (self.items[i]["shape"] - shape) / 0.6) for i in self.open])
+        best = self.open[int(np.argmin(d))]
+        if self.cur is not None and best != self.cur:
+            dc = d[self.open.index(self.cur)]
+            if self.hold < 2 or dc < d.min() + 0.35:          # 2コマは続ける / ほとんど差が無ければ替えない
+                best = self.cur
+        self.hold = self.hold + 1 if best == self.cur else 0
+        self.cur = best
+        base = self.base.astype(np.float32)
+        img = base if self.items[best]["src"].startswith(BASE_POSE) else base * (1 - self.mmask) + self.fixed[best] * self.mmask
+        if self.blinks and blink > 0.15:                      # まばたき: 目の開きが近いコマの目のまわりだけ
+            want = 1 - float(np.clip(blink, 0, 1))
+            e_open = max(1e-6, max(it.get("eye", 1.0) for it in self.items))
+            b = min(self.blinks, key=lambda i: abs(self.items[i].get("eye", 0) / e_open - want))
+            if self.items[b].get("eye", 0) / e_open < 0.85:
+                img = img * (1 - self.emask) + self.fixed[b] * self.emask
+        return np.clip(img + .5, 0, 255).astype(np.uint8), best
+
 
 def render(args):
     out = args.out
@@ -997,7 +1521,7 @@ def render(args):
     base = imread(os.path.join(out, "base.png"), cv2.IMREAD_UNCHANGED)
     rig = rig_load(meta["rig"])
     face = FaceRig(base, rig); body = BodyRig(base[..., 3], rig)
-    lib = Library(out) if meta["mode"] == "library" else None
+    lib = Library(out, base, rig) if meta["mode"] == "library" else None
     H, W = base.shape[:2]
     # キャラの層は 人物のまわりだけ(動く分の余白つき)
     ys, xs = np.nonzero(base[..., 3] > 10)
@@ -1008,20 +1532,48 @@ def render(args):
     fps = d["fps"]; n = d["n"]
     webm = os.path.join(out, "char.webm"); mp4 = os.path.join(out, "preview.mp4")
     enc = subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", f"{cw}x{ch}", "-r", str(fps), "-i", "-",
-                            "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", "28", "-row-mt", "1", "-deadline", "realtime",
-                            "-cpu-used", "8", "-auto-alt-ref", "0", webm], stdin=subprocess.PIPE)
+                            "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", "18", "-row-mt", "1", "-deadline", "good",
+                            "-cpu-used", "4", "-auto-alt-ref", "0", webm], stdin=subprocess.PIPE)
     plate = imread(os.path.join(out, "plate.png"))
     bg = cv2.resize(imread(args.bg), (W, H)) if args.bg and args.bg.lower().endswith(IMG_EXT) else plate
+    if getattr(args, "compose", "bg") == "original":
+        # 2026-12-05 ユーザー指定「背景と合成するか、元の画像のままリップシンクだけか、生成時に選べるように」:
+        # original は元の写真の背景のまま。グリーンバックは元の緑(人物の外の色の中央値)の無地、ふつうの写真は人物を消して埋めた元の背景
+        src_img = imread(os.path.join(out, "source.png"))
+        if src_img is not None and src_img.shape[:2] == (H, W) and is_greenscreen(src_img):
+            outside = base[..., 3] < 10
+            col = np.median(src_img[outside], 0) if outside.any() else np.float32([0, 255, 0])
+            bg = np.empty((H, W, 3), np.uint8); bg[:] = col.astype(np.uint8)
+        else:
+            bg = plate
     prev = subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "-",
                              "-i", d["audio"], "-map", "0:v", "-map", "1:a", "-af", "apad", "-shortest", "-c:v", "libx264", "-preset", "veryfast",
-                             "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", mp4], stdin=subprocess.PIPE)
+                             "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "aac", mp4], stdin=subprocess.PIPE)
     # 髪のバネ: 頭の動きに少し遅れてついていく
-    hx = hy = vx = vy = 0.0; w = 2 * math.pi * 1.7; z = 0.32; dt = 1 / fps
+    hx = hy = vx = vy = 0.0; w = 2 * math.pi * 1.7; dt = 1 / fps
+    z = 0.85 if os.environ.get("AVATAR_CALMHEAD", "1") != "0" else 0.32     # 揺れ戻し(びよびよ)を抑える
     meas = []
+    interp = None
+    if lib is not None and lib.lp and "jaw_t" in d and os.environ.get("AVATAR_INTERP", "1") != "0":
+        # ループ7 指摘3(b): 同じ形の系列の上下2枚を、唇・あごの点で位置合わせして混ぜる(段の間をなめらかに)。
+        # ループ9: ポーズの唇の点(輪郭・口角)をポーズ選びにも使うので、選ぶ前に作る
+        from mouth_interp import MouthInterp
+        interp = MouthInterp(lib)
+        log(f"口の補間: 系列 {', '.join(f'{f}={len(v)}' for f, v in interp.fam.items())}"
+            + (f" / 点がぶれて外したポーズ {interp.unstable}" if getattr(interp, "unstable", 0) else ""))
+    plan = lib.plan_lp(d["jaw_t"], d["shape_t"], d["close_t"], geo=interp.geometry() if interp is not None else None, fam_t=d.get("fam_t"))         if lib is not None and lib.lp and "jaw_t" in d else None
+    if plan is not None:
+        with open(os.path.join(out, "picks.json"), "w", encoding="utf-8") as f:
+            json.dump([dict(k=k, jaw_t=d["jaw_t"][k], shape_t=d["shape_t"][k], close=d["close_t"][k], pose=lib.items[i]["src"],
+                            pose_jaw=lib.items[i]["jaw"], pose_shape=lib.items[i]["shape"]) for k, i in enumerate(plan)], f, ensure_ascii=False)
     for k in range(n):
         jaw, shp, bl, br = d["jaw"][k], d["shape"][k], d["blink"][k], d["brow"][k]
         if lib is None:
             img = face.render(jaw, shp, bl, br)
+        elif interp is not None:
+            img, used = interp.compose(plan[k], d["jaw_t"][k], d["close_t"][k], bl)
+        elif plan is not None:
+            img, used = lib.compose_lp(plan[k], bl)
         else:
             img, used = lib.pick(jaw, shp, bl)
             procedural_blink = bl if not lib.blinks else 0.0
@@ -1157,6 +1709,12 @@ def hf(args):
     cW, cH = layer["canvas"]
     s = max(W / cW, H / cH)                                  # 元の画面をそのまま覆うように拡大
     ox, oy = (W - cW * s) / 2, (H - cH * s) / 2
+    # 2026-12-05 47.png(全身の縦長): 中央そろえで覆うと顔が画面の外に出た。あごが画面の 25%〜85% の外に出るなら、
+    # あごを 45% の高さに置く位置までずらす(はみ出しは画面の端まで)。胸から上の写真では何も変わらない
+    if meta.get("rig"):
+        chy = float(meta["rig"]["chin"][1]) * s
+        if oy + chy > H * 0.85 or oy + chy < H * 0.25:     # 顔が画面の外・端に出る時だけ(turtleneck は .67 で動かない)
+            oy = float(np.clip(H * 0.45 - chy, H - cH * s, 0))
     if args.bg:
         ext = os.path.splitext(args.bg)[1].lower(); bgname = "bg" + ext
         shutil.copy(args.bg, os.path.join(ad, bgname))
@@ -1278,17 +1836,26 @@ def main():
     ap.add_argument("--text", help="台詞(あると口の動きが正確になり、字幕も作れる)")
     ap.add_argument("--text-file")
     ap.add_argument("--fps", type=float, default=30)
-    ap.add_argument("--lead", type=int, default=1, help="口を音より何コマ先に動かすか")
+    ap.add_argument("--lead", type=int, default=int(os.environ.get("AVATAR_LEAD", "0")), help="口を音より何コマ先に動かすか")
     ap.add_argument("--tail", type=float, default=0.5)
+    ap.add_argument("--head", type=float, default=0.3,
+                    help="声の前に足す無音の秒数(声が頭から始まると、動画が口を開けた状態で始まるため)。0 で足さない")
     ap.add_argument("--seed", type=int, default=7)
     # 仕上げ
-    ap.add_argument("--bg", help="背景(画像/動画)。省略すると元写真から人物を消した背景")
+    ap.add_argument("--bg", help="背景(画像/動画)。--compose bg のときに使う。省略すると元写真から人物を消した背景")
+    ap.add_argument("--compose", choices=["original", "bg"],
+                    help="original: 元の画像のまま口だけ動かす(元の大きさ・背景、字幕などなし) / "
+                         "bg: 背景と合成して HyperFrames で字幕・名前の帯つきの 16:9 にする。省略時は --bg があれば bg、無ければ original")
     ap.add_argument("--canvas", default="1920x1080", help="HyperFrames の画面サイズ")
     ap.add_argument("--behind", help="人物の後ろに置く大見出し")
     ap.add_argument("--name", help="名前の帯の名前"); ap.add_argument("--role", help="名前の帯の肩書き")
     ap.add_argument("--accent", default="#2ee6a6", help="名前の帯の色")
     ap.add_argument("--no-render", action="store_true", help="HyperFrames のプロジェクトだけ作る")
     args = ap.parse_args()
+    if args.compose is None:
+        args.compose = "bg" if args.bg else "original"
+    if args.compose == "original" and args.bg:
+        ap.error("--compose original では --bg は使いません(背景と合成するなら --compose bg)")
     # LivePortrait / Wav2Lip のつなぎは別のフォルダで動くので、パスは絶対パスにしておく
     for k in ("out", "image", "video", "poses", "talking_video", "audio", "text_file", "bg"):
         v = getattr(args, k, None)
@@ -1307,7 +1874,12 @@ def main():
     if args.cmd in ("render", "all"):
         render(args)
     if args.cmd in ("hf", "all"):
-        hf(args)
+        if args.compose == "original":
+            # 元の画像のまま: 描画した preview.mp4(元の大きさ・音つき)をそのまま完成にする
+            shutil.copy(os.path.join(args.out, "preview.mp4"), os.path.join(args.out, "final.mp4"))
+            log(f"完成(元の画像のまま): {os.path.join(args.out, 'final.mp4')}")
+        else:
+            hf(args)
 
 
 if __name__ == "__main__":
